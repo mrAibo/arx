@@ -177,20 +177,15 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          sudo systemctl start docker || true
-          docker info >/dev/null 2>&1 || { echo "docker unavailable"; exit 1; }
-          docker run -d --name arx-minio-p8 -p 127.0.0.1:9000:9000 \
-            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            minio/minio:latest server /data --console-address ":9001"
-          for i in $(seq 1 30); do
-            docker run --rm --network host \
-              -e MC_HOST_p=http://minioadmin:minioadmin@127.0.0.1:9000 \
-              minio/mc:latest ls p/ >/dev/null 2>&1 && break
-            sleep 2
-          done
-          docker run --rm --network host \
-            -e MC_HOST_p=http://minioadmin:minioadmin@127.0.0.1:9000 \
-            minio/mc:latest mb p/arxtest
+          # MinIO removed its Docker Hub images; build the pinned official Go module.
+          export GOBIN="$RUNNER_TEMP/minio"
+          go install github.com/minio/minio@v0.0.0-20260212201848-7aac2a2c5b7c
+          MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
+            "$GOBIN/minio" server "$RUNNER_TEMP/minio-data" --address 127.0.0.1:9000 &
+          curl -fsS --retry 30 --retry-delay 1 --retry-connrefused \
+            http://127.0.0.1:9000/minio/health/ready
+          curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user minioadmin:minioadmin \
+            -X PUT http://127.0.0.1:9000/arxtest
           export ARX_MINIO_TEST=1
           export AWS_ENDPOINT_URL=http://127.0.0.1:9000
           export AWS_ACCESS_KEY_ID=minioadmin
