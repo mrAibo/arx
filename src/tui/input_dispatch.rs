@@ -783,30 +783,28 @@ pub(super) async fn handle_event(
                 }
                 // Ctrl+Space: hash for files, du/df for dirs
                 browser_input::BrowserRoute::InspectFocusedEntry => {
-                    let pane = state.active_pane();
+                    let location = state.active_pane().location.clone();
                     if let Some(entry) = visible_rows
                         .get(cursor)
                         .and_then(VisiblePaneRow::listed_entry)
+                        && let Location::Local(dir) = &location
                     {
-                        match entry.kind {
-                            EntryKind::Directory => {
-                                if let Location::Local(dir) = &pane.location {
-                                    let p = dir.join(&entry.name);
-                                    state.viewer_content =
-                                        FileInfoService::directory_summary(&p).await;
-                                    state.viewer_scroll = 0;
-                                }
+                        let path = dir.join(&entry.name);
+                        let effect = if entry.kind == EntryKind::Directory {
+                            Effect::DirectorySummary { path }
+                        } else {
+                            Effect::FileHash {
+                                path,
+                                size_label: entry.size.map(format_size).unwrap_or_default(),
                             }
-                            _ => {
-                                if let Location::Local(dir) = &pane.location {
-                                    let p = dir.join(&entry.name);
-                                    let size = entry.size.map(format_size).unwrap_or_default();
-                                    state.viewer_content =
-                                        FileInfoService::file_hash_summary(&p, &size).await;
-                                    state.viewer_scroll = 0;
-                                }
-                            }
-                        }
+                        };
+                        let id = effect_dispatcher.dispatch(
+                            EffectLane::Preview,
+                            EffectScope::Location(location),
+                            effect,
+                        );
+                        state.register_effect(EffectLane::Preview, id);
+                        state.message = Some(format!("Calculating {}…", entry.name));
                     }
                 }
                 // Alt+/ : recursive file search

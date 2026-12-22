@@ -11,16 +11,31 @@ pub struct ArchiveFs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveMemberRef {
+    /// Files: the exact name stored in the archive, which tar needs to find the
+    /// member again. Directories: the clean path used for browsing.
     pub member_path: String,
+}
+
+/// `tar czf x.tgz .` stores every name as `./name`; that prefix has no meaning.
+fn without_dot_prefix(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    path
+}
+
+/// Relative and traversal-free, apart from tar's leading `./`.
+pub(crate) fn is_safe_member_path(path: &str) -> bool {
+    let path = without_dot_prefix(path);
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
 }
 
 impl ArchiveFs {
     fn validated_member(path: &str) -> io::Result<&str> {
-        let safe = !path.is_empty()
-            && Path::new(path)
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)));
-        if safe {
+        if is_safe_member_path(path) {
             Ok(path)
         } else {
             Err(io::Error::new(
@@ -77,7 +92,7 @@ impl ArchiveFs {
     /// List entries inside an archive at `inner_path` (empty = root).
     /// Supported: .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, .zip.
     /// ponytail: shell-based listing; replace with libarchive when perf matters.
-    pub fn list(archive: &Path, inner_path: &str) -> io::Result<Vec<Entry>> {
+    pub fn list(archive: &Path, inner_path: &str) -> io::Result<Vec<ListedEntry>> {
         let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let is_zip = name.ends_with(".zip");
 
@@ -111,46 +126,39 @@ impl ArchiveFs {
         let mut seen = std::collections::BTreeSet::new();
         let mut result = Vec::new();
 
-        for line in stdout.lines() {
+        for raw in stdout.lines() {
             // `unzip -Z -1` and `tar tf` both emit one full member path per
             // line, preserving spaces and Unicode. No column parsing needed.
-            let entry_path = line.trim();
-
-            if entry_path.is_empty() || entry_path.ends_with('/') {
-                continue; // skip dir markers, we'll infer dirs from paths
-            }
-
-            // Filter: only entries under the current inner_path
-            if !prefix.is_empty() && !entry_path.starts_with(&prefix) {
+            // Only entries under the current inner_path:
+            let Some(relative) = without_dot_prefix(raw).strip_prefix(&prefix) else {
                 continue;
-            }
-
-            let relative = entry_path[prefix.len()..].to_string();
-
-            // Only show immediate children
-            if relative.contains('/') && !relative.ends_with('/') {
-                // This file is in a subdirectory — skip file, but ensure the subdir exists
-                let dir_name = relative.split('/').next().unwrap_or(&relative);
-                if !seen.contains(dir_name) {
-                    seen.insert(dir_name.to_string());
-                    result.push(Entry {
-                        name: dir_name.to_string(),
+            };
+            let (entry, member_path) = match relative.split_once('/') {
+                // A deeper member or a "dir/" marker: show the directory once.
+                Some((directory, _)) => (
+                    Entry {
+                        name: directory.to_string(),
                         kind: EntryKind::Directory,
                         size: None,
                         modified_unix_ms: None,
-                    });
-                }
-                continue;
-            }
-
-            if seen.insert(relative.clone()) {
-                // Determine if it's a file or directory
-                // ponytail: tar doesn't distinguish; assume all are files
-                result.push(Entry {
-                    name: relative,
-                    kind: EntryKind::File,
-                    size: None,
-                    modified_unix_ms: None,
+                    },
+                    format!("{prefix}{directory}"),
+                ),
+                None => (
+                    Entry {
+                        name: relative.to_string(),
+                        // ponytail: tar doesn't distinguish; assume all are files
+                        kind: EntryKind::File,
+                        size: None,
+                        modified_unix_ms: None,
+                    },
+                    raw.to_string(),
+                ),
+            };
+            if !entry.name.is_empty() && seen.insert(entry.name.clone()) {
+                result.push(ListedEntry {
+                    entry,
+                    identity: EntryIdentity::ArchiveMember(ArchiveMemberRef { member_path }),
                 });
             }
         }
@@ -158,12 +166,16 @@ impl ArchiveFs {
         // Sort dirs first
         result.sort_by(|a, b| {
             match (
-                a.kind == EntryKind::Directory,
-                b.kind == EntryKind::Directory,
+                a.entry.kind == EntryKind::Directory,
+                b.entry.kind == EntryKind::Directory,
             ) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
-                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                _ => a
+                    .entry
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.entry.name.to_lowercase()),
             }
         });
 
@@ -180,13 +192,16 @@ pub struct ArchiveProvider {
 #[async_trait::async_trait]
 impl super::VfsProvider for ArchiveProvider {
     fn list(&self, path: &str) -> io::Result<Vec<Entry>> {
-        ArchiveFs::list(&self.archive, path)
+        Ok(ArchiveFs::list(&self.archive, path)?
+            .into_iter()
+            .map(|listed| listed.entry)
+            .collect())
     }
 
     async fn list_async(&self, path: &str) -> io::Result<Vec<Entry>> {
         let archive = self.archive.clone();
         let path = path.to_string();
-        tokio::task::spawn_blocking(move || ArchiveFs::list(&archive, &path))
+        tokio::task::spawn_blocking(move || ArchiveProvider { archive }.list(&path))
             .await
             .map_err(|error| io::Error::other(format!("archive worker failed: {error}")))?
     }
@@ -208,23 +223,13 @@ impl super::VfsProvider for ArchiveProvider {
                 "archive provider requires an archive location",
             ));
         };
-        let prefix = inner_path.trim_matches('/');
-        let entries = self.list_async(inner_path).await?;
+        let archive = self.archive.clone();
+        let inner_path = inner_path.trim_matches('/').to_string();
+        let entries = tokio::task::spawn_blocking(move || ArchiveFs::list(&archive, &inner_path))
+            .await
+            .map_err(|error| io::Error::other(format!("archive worker failed: {error}")))??;
         Ok(ProviderListingPage {
-            entries: entries
-                .into_iter()
-                .map(|entry| {
-                    let member_path = if prefix.is_empty() {
-                        entry.name.clone()
-                    } else {
-                        format!("{prefix}/{}", entry.name)
-                    };
-                    ListedEntry {
-                        entry,
-                        identity: EntryIdentity::ArchiveMember(ArchiveMemberRef { member_path }),
-                    }
-                })
-                .collect(),
+            entries,
             continuation: None,
         })
     }
@@ -313,6 +318,69 @@ mod tests {
         );
 
         let entries = ArchiveFs::list(&archive, "").unwrap();
-        assert!(entries.iter().any(|e| e.name == "file with spaces.txt"));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.entry.name == "file with spaces.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn tar_of_current_directory_can_be_browsed_and_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(source.join("sub/empty")).unwrap();
+        std::fs::write(source.join("top.txt"), b"top").unwrap();
+        std::fs::write(source.join("sub/deep.txt"), b"deep").unwrap();
+        let archive = temp.path().join("fixture.tgz");
+        assert!(
+            std::process::Command::new("tar")
+                .args(["czf", archive.to_str().unwrap(), "."])
+                .current_dir(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let names = |entries: &[ListedEntry]| -> Vec<(String, EntryKind)> {
+            entries
+                .iter()
+                .map(|listed| (listed.entry.name.clone(), listed.entry.kind))
+                .collect()
+        };
+
+        let root = ArchiveFs::list(&archive, "").unwrap();
+        assert_eq!(
+            names(&root),
+            [
+                ("sub".into(), EntryKind::Directory),
+                ("top.txt".into(), EntryKind::File)
+            ]
+        );
+        let sub = ArchiveFs::list(&archive, "sub").unwrap();
+        assert_eq!(
+            names(&sub),
+            [
+                ("empty".into(), EntryKind::Directory),
+                ("deep.txt".into(), EntryKind::File)
+            ]
+        );
+
+        let location = Location::Archive {
+            archive: archive.clone(),
+            inner_path: "sub".into(),
+        };
+        let read = ArchiveProvider { archive }
+            .read_listed_prefix_bytes(&location, &sub[1], 100)
+            .await
+            .unwrap();
+        assert_eq!(read.bytes, b"deep");
+    }
+
+    #[test]
+    fn dot_prefix_does_not_open_a_way_out() {
+        assert!(is_safe_member_path("./a/b"));
+        for path in ["", "./", "./../a", ".//etc/passwd", "a/../b", "/a"] {
+            assert!(!is_safe_member_path(path), "{path}");
+        }
     }
 }

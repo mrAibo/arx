@@ -20,8 +20,8 @@ use arx::input::{ContextHint, KeyResolution, KeyRouter, command_bar_rows};
 #[cfg(test)]
 use arx::services::WorkspaceSyncController;
 use arx::services::{
-    DesktopService, FileInfoService, GitService, PaneListingContinuation, PaneLoadPurpose,
-    PaneLoader, SyncLaunchId, WorkspaceScanOptions, WorkspaceScanner,
+    DesktopService, FileInfoService, PaneListingContinuation, PaneLoadPurpose, PaneLoader,
+    SyncLaunchId, WorkspaceScanOptions, WorkspaceScanner,
 };
 #[cfg(test)]
 use arx::services::{PaneLoadResponse, PaneNextPageResponse, QuickActionOutcome};
@@ -109,6 +109,10 @@ pub async fn run(config: arx::config::ArxConfig, keymap: arx::input::Keymap) -> 
     }
 }
 
+/// Without input or events the screen is still redrawn every 10 x 50 ms, for
+/// values that change silently: transfer rates, scan progress, SSH test results.
+const QUIET_REDRAW_TICKS: u32 = 10;
+
 #[allow(clippy::collapsible_if)]
 async fn event_loop(
     terminal: &mut DefaultTerminal,
@@ -143,11 +147,23 @@ async fn event_loop(
         if state.should_quit {
             break;
         }
-        // Cache Git status by location instead of spawning two git processes
-        // from render() on every 50ms frame.
+        // Everything the shell printed so far goes into this frame.
+        if let Some(ref mut term) = state.term {
+            term.drain();
+        }
+        // Git may be slow in a large repository, so it runs in the background,
+        // once per location.
         let active_location = state.active_pane().location.clone();
         if state.git_status_location.as_ref() != Some(&active_location) {
-            state.git_status = GitService::status_suffix(&active_location).await;
+            state.git_status.clear();
+            let id = runtime.effect_dispatcher.dispatch(
+                EffectLane::GitStatus,
+                EffectScope::Location(active_location.clone()),
+                Effect::GitStatus {
+                    location: active_location.clone(),
+                },
+            );
+            state.register_effect(EffectLane::GitStatus, id);
             state.git_status_location = Some(active_location);
         }
         let left_visible = apply_filter_with_parent_and_continuation(
@@ -215,15 +231,26 @@ async fn event_loop(
         state.left.split_list_offset = split_left_list.offset();
         state.right.list_offset = right_list.offset();
         state.right.split_list_offset = split_right_list.offset();
-        // Drain terminal output if active
-        if let Some(ref mut term) = state.term {
-            term.drain();
-        }
-
-        let runtime_event = if pending_input.is_empty() {
-            runtime.next_event().await
-        } else {
-            RuntimeEvent::Tick
+        // Building a frame walks the whole listing, so quiet ticks wait here.
+        let mut quiet_ticks = 0;
+        let runtime_event = loop {
+            let event = if pending_input.is_empty() {
+                runtime.next_event().await
+            } else {
+                RuntimeEvent::Tick
+            };
+            if !matches!(event, RuntimeEvent::Tick)
+                || !pending_input.is_empty()
+                || state.pending_editor
+                || event::poll(std::time::Duration::ZERO)?
+                || state.term.as_mut().is_some_and(|term| term.drain())
+            {
+                break event;
+            }
+            quiet_ticks += 1;
+            if quiet_ticks == QUIET_REDRAW_TICKS {
+                break event;
+            }
         };
         let next_input = match runtime_event {
             RuntimeEvent::WorkspaceScan(response) => {
@@ -292,9 +319,6 @@ async fn event_loop(
                 if outcome.refresh_panes {
                     refresh_idle_panes(&runtime.pane_loader, &mut state);
                 }
-                if let Some(ref mut term) = state.term {
-                    term.drain();
-                }
                 continue;
             }
             RuntimeEvent::Tick => {
@@ -309,9 +333,6 @@ async fn event_loop(
                 if let Some(input) = pending_input.pop_front() {
                     Some(input)
                 } else {
-                    if let Some(ref mut term) = state.term {
-                        term.drain();
-                    }
                     if state.pending_editor {
                         None
                     } else {

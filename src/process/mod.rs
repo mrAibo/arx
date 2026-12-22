@@ -11,8 +11,8 @@ use tokio::process::Command;
 
 use crate::effects::{Effect, EffectEvent, ProgressSlot};
 use crate::services::{
-    DesktopService, DiffService, FileInfoService, InfrastructureService, PreviewService,
-    QuickActionService, TreeService, preview,
+    DesktopService, DiffService, FileInfoService, GitService, InfrastructureService,
+    PreviewService, QuickActionService, TreeService, preview,
 };
 use crate::vfs::{
     CancellationFlag, MAX_REMOTE_EDIT_BYTES, ProviderRegistry, RemoteEditSession, RemoteEditState,
@@ -159,6 +159,9 @@ impl ProcessService {
             | Effect::ListTmuxSessions
             | Effect::ListScreenSessions
             | Effect::DirectoryChildrenSizes { .. }
+            | Effect::DirectorySummary { .. }
+            | Effect::FileHash { .. }
+            | Effect::GitStatus { .. }
             | Effect::UnifiedDiff { .. }
             | Effect::InfrastructureSnapshot
             | Effect::TreeSnapshot { .. }
@@ -482,6 +485,17 @@ impl ProcessService {
                     lines,
                 }
             }
+            Effect::DirectorySummary { path } => EffectEvent::ViewerLines {
+                title: format!("Directory size: {}", path.display()),
+                lines: FileInfoService::directory_summary(&path).await,
+            },
+            Effect::FileHash { path, size_label } => EffectEvent::ViewerLines {
+                title: format!("SHA-256: {}", path.display()),
+                lines: FileInfoService::file_hash_summary(&path, &size_label).await,
+            },
+            Effect::GitStatus { location } => EffectEvent::GitStatus {
+                suffix: GitService::status_suffix(&location).await,
+            },
             Effect::UnifiedDiff { left, right } => {
                 match DiffService::unified(&left, &right).await {
                     Ok(lines) => EffectEvent::ViewerLines {

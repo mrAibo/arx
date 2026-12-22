@@ -126,6 +126,7 @@ pub(super) fn apply_effect_event(state: &mut AppState, lane: EffectLane, event: 
             state.viewer_scroll = 0;
             state.message = Some(title);
         }
+        EffectEvent::GitStatus { suffix } => state.git_status = suffix,
         EffectEvent::InfrastructureLines { lines } => {
             state.infrastructure_lines = if lines.is_empty() {
                 vec!["No SSH hosts discovered".into()]
@@ -392,6 +393,23 @@ mod tests {
             scope,
             event,
         }
+    }
+
+    #[test]
+    fn late_git_status_of_a_left_directory_is_ignored() {
+        let mut state = AppState::default();
+        let scope = EffectScope::Location(state.left.location.clone());
+        let event = |suffix: &str| EffectEvent::GitStatus {
+            suffix: suffix.into(),
+        };
+        let lane = EffectLane::GitStatus;
+        state.register_effect(lane, EffectId(2));
+        let old = response(EffectId(1), lane, scope.clone(), event("old"));
+        handle_effect_response(old, &mut state, &loader());
+        assert_eq!(state.git_status, "");
+        let new = response(EffectId(2), lane, scope, event("new"));
+        handle_effect_response(new, &mut state, &loader());
+        assert_eq!(state.git_status, "new");
     }
 
     // ── #7 review: display-safe multiplexer presentation, exact raw targets ──

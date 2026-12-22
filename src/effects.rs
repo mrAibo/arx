@@ -28,6 +28,17 @@ pub enum Effect {
     DirectoryChildrenSizes {
         path: PathBuf,
     },
+    /// Total size and free space of a directory.
+    DirectorySummary {
+        path: PathBuf,
+    },
+    FileHash {
+        path: PathBuf,
+        size_label: String,
+    },
+    GitStatus {
+        location: Location,
+    },
     UnifiedDiff {
         left: PathBuf,
         right: PathBuf,
@@ -196,6 +207,9 @@ pub enum EffectEvent {
     ViewerLines {
         title: String,
         lines: Vec<String>,
+    },
+    GitStatus {
+        suffix: String,
     },
     InfrastructureLines {
         lines: Vec<String>,

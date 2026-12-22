@@ -75,9 +75,11 @@ impl TermPane {
         })
     }
 
-    /// Drain PTY output into buffer. Call in the event loop.
-    pub fn drain(&mut self) {
+    /// Drain PTY output into buffer; true when there was any. Call in the event loop.
+    pub fn drain(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(chunk) = self.reader.try_recv() {
+            changed = true;
             let cleaned = strip_ansi(&chunk);
             for part in cleaned.split_inclusive('\n') {
                 if let Some(last) = self.buffer.last_mut() {
@@ -96,6 +98,7 @@ impl TermPane {
         if self.buffer.len() > self.size.rows as usize {
             self.scroll = self.buffer.len().saturating_sub(self.size.rows as usize);
         }
+        changed
     }
 
     /// Send data to the PTY master (stdin of the shell)
