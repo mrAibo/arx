@@ -766,40 +766,20 @@ pub(super) async fn handle_event(
                         entry_mutation: EntryMutation::None,
                     });
                 }
-                browser_input::BrowserRoute::TreeFilterBackspace => {
-                    state.tree_filter.pop();
-                    return Ok(InputDispatchOutcome {
-                        flow: InputFlow::ContinueLoop,
-                        entry_mutation: EntryMutation::None,
-                    });
+                browser_input::BrowserRoute::SwitchPane => focus_next_section(state),
+                browser_input::BrowserRoute::MoveUp => move_cursor(state, -1, entries.len()),
+                browser_input::BrowserRoute::MoveDown => move_cursor(state, 1, entries.len()),
+                browser_input::BrowserRoute::PageUp => {
+                    move_cursor(state, -page_rows(state), entries.len())
                 }
-                browser_input::BrowserRoute::SwitchPane => {
-                    let pane = state.active_pane_mut();
-                    if pane.split {
-                        pane.split_active = !pane.split_active;
-                    } else {
-                        state.apply(Action::SwitchPane);
-                    }
+                browser_input::BrowserRoute::PageDown => {
+                    move_cursor(state, page_rows(state), entries.len())
                 }
-                browser_input::BrowserRoute::MoveUp => {
-                    let pane = state.active_pane_mut();
-                    if pane.split && pane.split_active {
-                        if pane.split_cursor > 0 {
-                            pane.split_cursor -= 1;
-                        }
-                    } else if cursor > 0 {
-                        pane.cursor -= 1;
-                    }
+                browser_input::BrowserRoute::MoveFirst => {
+                    move_cursor(state, i32::MIN, entries.len())
                 }
-                browser_input::BrowserRoute::MoveDown => {
-                    let pane = state.active_pane_mut();
-                    if pane.split && pane.split_active {
-                        if pane.split_cursor + 1 < entries.len() {
-                            pane.split_cursor += 1;
-                        }
-                    } else if cursor + 1 < entries.len() {
-                        pane.cursor += 1;
-                    }
+                browser_input::BrowserRoute::MoveLast => {
+                    move_cursor(state, i32::MAX, entries.len())
                 }
                 // Ctrl+Space: hash for files, du/df for dirs
                 browser_input::BrowserRoute::InspectFocusedEntry => {
@@ -1184,8 +1164,13 @@ pub(super) async fn handle_event(
                 browser_input::BrowserRoute::CloseInfrastructure => {
                     state.close_overlay(OverlayKind::Infrastructure);
                 }
-                browser_input::BrowserRoute::TreeFilterChar(c) => {
-                    state.tree_filter.push(c);
+                route @ (browser_input::BrowserRoute::TreeFilterChar(_)
+                | browser_input::BrowserRoute::TreeFilterBackspace) => {
+                    if let browser_input::BrowserRoute::TreeFilterChar(c) = route {
+                        state.tree_filter.push(c);
+                    } else {
+                        state.tree_filter.pop();
+                    }
                     let location = state.active_pane().location.clone();
                     let id = effect_dispatcher.dispatch(
                         EffectLane::Tree,
@@ -1421,6 +1406,44 @@ fn set_section_cursor(state: &mut AppState, pane: Pane, section: SplitSection, v
         SplitSection::Primary => pane_state.cursor = value,
         SplitSection::Secondary => pane_state.split_cursor = value,
     }
+}
+
+/// Tab order: a split pane's second view comes before the other pane.
+fn focus_next_section(state: &mut AppState) {
+    let pane = state.active_pane_mut();
+    if pane.split && !pane.split_active {
+        pane.split_active = true;
+    } else {
+        pane.split_active = false;
+        state.apply(Action::SwitchPane);
+        state.active_pane_mut().split_active = false;
+    }
+}
+
+/// Move the focused cursor by `delta` rows, stopping at both ends.
+fn move_cursor(state: &mut AppState, delta: i32, visible_len: usize) {
+    let pane = state.active;
+    let section = split_section_of(state, pane);
+    pane_wheel(state, pane, section, delta, visible_len);
+}
+
+/// Rows one page moves: the focused list's height, keeping one row in view.
+fn page_rows(state: &AppState) -> i32 {
+    let area = match state.active {
+        Pane::Left => state.left_area,
+        Pane::Right => state.right_area,
+    };
+    let pane = state.active_pane();
+    let height = area.map_or(0, |area| {
+        let rects =
+            split_layout::split_rects(area, pane.split, pane.split_orientation, pane.split_ratio);
+        match split_section_of(state, state.active) {
+            SplitSection::Secondary => rects.secondary.unwrap_or(rects.primary).height,
+            SplitSection::Primary => rects.primary.height,
+        }
+    });
+    // Two border rows plus the row that stays visible.
+    i32::from(height.saturating_sub(3).max(1))
 }
 
 fn pane_wheel(
@@ -1800,5 +1823,49 @@ mod tests {
                 "event_loop contains {forbidden}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn tab_visits_both_split_views_then_the_other_pane() {
+        let mut state = AppState::default();
+        state.left.split = true;
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            focus_next_section(&mut state);
+            visited.push((state.active, state.active_pane().split_active));
+        }
+        assert_eq!(
+            visited,
+            [
+                (Pane::Left, true),
+                (Pane::Right, false),
+                (Pane::Left, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn paging_follows_the_visible_height_and_stops_at_the_ends() {
+        let mut state = AppState {
+            left_area: Some(Rect::new(0, 0, 40, 13)),
+            ..AppState::default()
+        };
+        assert_eq!(page_rows(&state), 10);
+        let page = page_rows(&state);
+        move_cursor(&mut state, page, 15);
+        assert_eq!(state.left.cursor, 10);
+        move_cursor(&mut state, page, 15);
+        assert_eq!(state.left.cursor, 14);
+        move_cursor(&mut state, i32::MIN, 15);
+        assert_eq!(state.left.cursor, 0);
+        move_cursor(&mut state, i32::MAX, 15);
+        assert_eq!(state.left.cursor, 14);
+        move_cursor(&mut state, i32::MAX, 0);
+        assert_eq!(state.left.cursor, 0);
     }
 }

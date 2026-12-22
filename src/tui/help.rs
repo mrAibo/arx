@@ -124,7 +124,7 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
             "Core Workflow",
             Style::default().fg(Color::Cyan),
         )),
-        Line::from("  Tab           Switch pane (left ↔ right)"),
+        Line::from("  Tab           Next pane (split view first)"),
         Line::from(format!(
             "  {}Hosts / SFTP (connect remote)",
             k(ActionId::OpenHosts)
@@ -154,6 +154,7 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled("Navigation", Style::default().fg(Color::Cyan))),
         Line::from("  j / ↓ / k / ↑      Move cursor"),
+        Line::from("  PgUp/PgDn/Home/End Page up / down, first, last"),
         Line::from("  Enter              Enter directory / content diff"),
         Line::from("  Backspace          Parent directory"),
         Line::from("  Ctrl+G             Go to path"),
@@ -204,8 +205,8 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         )),
         Line::from(format!("  {}Toggle selection", k(ActionId::ToggleSelect))),
         Line::from("  *              Invert selection"),
-        Line::from("  +              Select by glob pattern"),
-        Line::from("  /              Quick filter by name"),
+        Line::from("  +              Select by pattern (*.txt)"),
+        Line::from("  /              Quick filter by name or pattern"),
         Line::from("  Ctrl+H         Toggle hidden (dot) files"),
         Line::from("  Alt+T          Toggle panel mode (Full/Brief)"),
         Line::from(""),

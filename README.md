@@ -194,13 +194,15 @@ Multiple selected current sibling roots can be copied as one queued job in both 
 | Key | Action |
 |---|---|
 | j / ↓ / k / ↑ | Move cursor |
+| PageUp / PageDown / Home / End | Move by page / to the first or last entry |
 | Enter | Enter directory / archive / content diff |
 | Backspace | Parent / exit archive |
-| Tab | Switch active pane |
+| Tab | Next pane; in a split pane, its second view first |
 | Ctrl+G | Go to path |
 | Ctrl+H | Toggle hidden files |
-| Alt+Down / Alt+Up | Directory history |
+| Alt+Down | Back in directory history |
 | Space | Toggle selection |
+| + | Select by pattern, e.g. `*.txt` (upper/lower case is ignored) |
 | Shift+Left-click | Inclusive real-row range selection |
 | Right-click | Provider-aware typed context menu |
 | Ctrl+P | Command Center |

@@ -57,7 +57,12 @@ impl KeyStroke {
 
 impl From<KeyEvent> for KeyStroke {
     fn from(value: KeyEvent) -> Self {
-        Self::new(value.code, value.modifiers)
+        // Terminals send one byte for Ctrl+\ and Ctrl+4; crossterm names it Ctrl+4.
+        let code = match value.code {
+            KeyCode::Char('4') if value.modifiers == KeyModifiers::CONTROL => KeyCode::Char('\\'),
+            code => code,
+        };
+        Self::new(code, value.modifiers)
     }
 }
 
@@ -949,6 +954,15 @@ mod tests {
         assert_eq!(
             router.resolve_stroke(InputContext::Browser, plain(' ')),
             KeyResolution::Action(Action::ToggleSelect)
+        );
+    }
+
+    #[test]
+    fn ctrl_backslash_works_as_the_terminal_reports_it() {
+        let event = KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL);
+        assert_eq!(
+            KeyRouter::default().resolve(InputContext::Browser, event),
+            KeyResolution::Action(Action::ToggleSplitPane)
         );
     }
 

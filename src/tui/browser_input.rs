@@ -9,6 +9,10 @@ pub(super) enum BrowserRoute {
     SwitchPane,
     MoveUp,
     MoveDown,
+    PageUp,
+    PageDown,
+    MoveFirst,
+    MoveLast,
     InspectFocusedEntry,
     BeginRecursiveSearch,
     BeginFilter,
@@ -60,8 +64,24 @@ pub(super) fn classify(state: &AppState, key: KeyEvent) -> BrowserRoute {
         return TreeFilterBackspace;
     }
 
+    // The tree filter is a text field: letters are typed, not commands.
+    if let KeyCode::Char(c) = key.code
+        && state.show_tree
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return TreeFilterChar(c);
+    }
+
     match key.code {
         KeyCode::Tab => SwitchPane,
+        KeyCode::PageUp => PageUp,
+        KeyCode::PageDown => PageDown,
+        KeyCode::Home => MoveFirst,
+        KeyCode::End => MoveLast,
+        // Before plain Down, which would swallow it.
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => HistoryBack,
         KeyCode::Up | KeyCode::Char('k') => MoveUp,
         KeyCode::Down | KeyCode::Char('j') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             MoveDown
@@ -83,7 +103,6 @@ pub(super) fn classify(state: &AppState, key: KeyEvent) -> BrowserRoute {
         KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => FileAttributes,
         KeyCode::Char('i') if key.modifiers.contains(KeyModifiers::CONTROL) => FileInfo,
         KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::ALT) => SyncOtherPane,
-        KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => HistoryBack,
         KeyCode::Left
             if key.modifiers.contains(KeyModifiers::CONTROL)
                 && key.modifiers.contains(KeyModifiers::SHIFT) =>
@@ -218,7 +237,16 @@ pub fn validate_user_browser_bindings(keymap: &arx::input::Keymap) -> Result<(),
         };
         let event = to_key_event(first);
         for state in representative_states().iter() {
-            if !matches!(classify(state, event), BrowserRoute::Unhandled) {
+            // Paging keys were free before they became built in; an existing user
+            // binding for them keeps working because the keymap is asked first.
+            if !matches!(
+                classify(state, event),
+                BrowserRoute::Unhandled
+                    | BrowserRoute::PageUp
+                    | BrowserRoute::PageDown
+                    | BrowserRoute::MoveFirst
+                    | BrowserRoute::MoveLast
+            ) {
                 return Err(format!(
                     "{} conflicts with a built-in browser route for {}",
                     first.label(),
@@ -268,6 +296,36 @@ mod tests {
             classify(&state, key(KeyCode::Char('t'), KeyModifiers::ALT)),
             BrowserRoute::TogglePanelMode
         );
+    }
+
+    #[test]
+    fn navigation_keys_are_routed() {
+        for (code, expected) in [
+            (KeyCode::PageUp, BrowserRoute::PageUp),
+            (KeyCode::PageDown, BrowserRoute::PageDown),
+            (KeyCode::Home, BrowserRoute::MoveFirst),
+            (KeyCode::End, BrowserRoute::MoveLast),
+        ] {
+            assert_eq!(route(code, KeyModifiers::NONE), expected);
+        }
+        assert_eq!(
+            route(KeyCode::Down, KeyModifiers::ALT),
+            BrowserRoute::HistoryBack
+        );
+    }
+
+    #[test]
+    fn tree_filter_accepts_every_plain_character() {
+        let state = AppState {
+            show_tree: true,
+            ..AppState::default()
+        };
+        for c in "jk/*+:".chars() {
+            assert_eq!(
+                classify(&state, key(KeyCode::Char(c), KeyModifiers::NONE)),
+                BrowserRoute::TreeFilterChar(c)
+            );
+        }
     }
 
     #[test]

@@ -477,11 +477,18 @@ fn apply_filter<'a>(entries: &'a [ListedEntry], filter: &str) -> Vec<&'a ListedE
         entries.iter().collect()
     } else {
         let (name_filter, size_min, size_max) = parse_filter(filter);
+        let is_glob = name_filter.contains(['*', '?']);
         entries
             .iter()
             .filter(|listed| {
                 let entry = &listed.entry;
-                if !name_filter.is_empty() && !entry.name.to_lowercase().contains(&name_filter) {
+                let name = entry.name.to_lowercase();
+                let name_matches = if is_glob {
+                    arx::remote::ssh_config::wildcard_match(&name, &name_filter)
+                } else {
+                    name.contains(&name_filter)
+                };
+                if !name_matches {
                     return false;
                 }
                 match (size_min, size_max) {
@@ -4279,6 +4286,31 @@ mod tests {
         );
 
         assert!(state.pane_listing_continuations.is_empty());
+    }
+
+    #[test]
+    fn filter_understands_globs_and_plain_text() {
+        let entries: Vec<ListedEntry> = ["a.txt", "B.TXT", "a.txt.bak", "txt"]
+            .into_iter()
+            .map(|name| ListedEntry {
+                entry: Entry {
+                    name: name.into(),
+                    kind: EntryKind::File,
+                    size: None,
+                    modified_unix_ms: None,
+                },
+                identity: EntryIdentity::Other,
+            })
+            .collect();
+        let names = |filter: &str| -> Vec<&str> {
+            apply_filter(&entries, filter)
+                .into_iter()
+                .map(|listed| listed.entry.name.as_str())
+                .collect()
+        };
+        assert_eq!(names("*.txt"), ["a.txt", "B.TXT"]);
+        assert_eq!(names("a.txt?bak"), ["a.txt.bak"]);
+        assert_eq!(names(".txt"), ["a.txt", "B.TXT", "a.txt.bak"]);
     }
 
     #[test]
