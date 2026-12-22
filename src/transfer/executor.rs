@@ -959,7 +959,8 @@ async fn run_rsync(
 /// One `--info=progress2` line: `  1234567  45%  10.00MB/s  0:00:01 (...)`.
 fn parse_rsync_progress(line: &[u8]) -> Option<TypedTransferProgress> {
     let mut fields = std::str::from_utf8(line).ok()?.split_whitespace();
-    let completed: u64 = fields.next()?.parse().ok()?;
+    // rsync 3.5 appends the unit: `1234567B`.
+    let completed: u64 = fields.next()?.trim_end_matches('B').parse().ok()?;
     let percent: u64 = fields.next()?.strip_suffix('%')?.parse().ok()?;
     Some(TypedTransferProgress::Bytes {
         completed,
@@ -1240,6 +1241,13 @@ mod tests {
             Some(TypedTransferProgress::Bytes {
                 completed: 32_768_000,
                 total: Some(65_536_000),
+            })
+        );
+        assert_eq!(
+            parse_rsync_progress(b"  400000B 100% 367232000B/s    0:00:00 (xfr#2, to-chk=0/2)"),
+            Some(TypedTransferProgress::Bytes {
+                completed: 400_000,
+                total: Some(400_000),
             })
         );
         assert_eq!(
