@@ -1,10 +1,13 @@
 use std::ffi::OsString;
 use std::io;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::io::AsyncReadExt;
+
+use crate::remote::openssh_sftp::{connect_failure, drain_stderr};
 use crate::vfs::{Location, ProviderRegistry, local::LocalFs, webdav::WebDavProvider};
 
 use super::archive_extract;
@@ -36,8 +39,8 @@ pub enum TransferExecutionError {
         method: TransferMethod,
         reason: String,
     },
-    #[error("rsync failed for {item} with exit code {code:?}")]
-    RsyncFailed { item: String, code: Option<i32> },
+    #[error("rsync: {reason}")]
+    RsyncFailed { reason: String },
     #[error("transfer worker failed: {0}")]
     Worker(String),
     #[error("transfer I/O failed: {source}")]
@@ -781,50 +784,64 @@ async fn execute_rsync(
         });
     }
 
-    let items: Vec<Option<&str>> = if plan.intent == TransferIntent::Synchronize {
-        vec![None]
+    // One process for the whole selection, so progress has one honest total.
+    // shortcut: names go on the command line; use --files-from if selections
+    // ever outgrow the OS argument limit (rsync then fails to start).
+    ensure_not_cancelled(&cancel, 0)?;
+    run_rsync(
+        &build_rsync_args(plan, names)?,
+        remote_alias(plan),
+        &cancel,
+        on_progress,
+    )
+    .await?;
+
+    let total = if plan.intent == TransferIntent::Synchronize {
+        1
     } else {
-        names.iter().map(|name| Some(name.as_str())).collect()
+        names.len()
     };
+    Ok(TransferOutcome {
+        completed: total,
+        total,
+    })
+}
 
-    let total = items.len();
-    let mut completed = 0;
-    for item in items {
-        ensure_not_cancelled(&cancel, completed)?;
-        let args = build_rsync_args(plan, item)?;
-        run_rsync(&args, &cancel, completed, item.unwrap_or(".")).await?;
-        completed += 1;
-        on_progress(TypedTransferProgress::Items {
-            completed: completed as u64,
-            total: Some(total as u64),
-        });
-    }
-
-    Ok(TransferOutcome { completed, total })
+fn remote_alias(plan: &TransferPlan) -> Option<&str> {
+    [&plan.source, &plan.destination]
+        .into_iter()
+        .find_map(|location| match location {
+            Location::Sftp { host, .. } => Some(host.as_str()),
+            _ => None,
+        })
 }
 
 fn build_rsync_args(
     plan: &TransferPlan,
-    item: Option<&str>,
+    names: &[String],
 ) -> Result<Vec<OsString>, TransferExecutionError> {
-    let source = endpoint_arg(
-        &plan.source,
-        item,
-        plan.intent == TransferIntent::Synchronize,
-    )?;
-    let destination = endpoint_arg(&plan.destination, None, false)?;
     let suffix = backup_suffix();
-
-    Ok(vec![
+    let mut args = vec![
         OsString::from("--archive"),
         OsString::from("--partial"),
         OsString::from("--protect-args"),
         OsString::from("--backup"),
         OsString::from(format!("--suffix={suffix}")),
+        // Whole-transfer progress: plain byte counts against a total known upfront.
+        OsString::from("--info=progress2"),
+        OsString::from("--no-human-readable"),
+        OsString::from("--no-inc-recursive"),
         OsString::from("--"),
-        source,
-        destination,
-    ])
+    ];
+    if plan.intent == TransferIntent::Synchronize {
+        args.push(endpoint_arg(&plan.source, None, true)?);
+    } else {
+        for name in names {
+            args.push(endpoint_arg(&plan.source, Some(name), false)?);
+        }
+    }
+    args.push(endpoint_arg(&plan.destination, None, false)?);
+    Ok(args)
 }
 
 fn endpoint_arg(
@@ -842,18 +859,17 @@ fn endpoint_arg(
             Ok(path.into_os_string())
         }
         Location::Sftp { host, path } => {
-            let mut remote_path = path.trim_end_matches('/').to_string();
-            if let Some(name) = item {
-                if !remote_path.is_empty() {
-                    remote_path.push('/');
-                }
-                remote_path.push_str(name);
-            } else if sync_contents {
-                if !remote_path.is_empty() {
-                    remote_path.push('/');
-                }
-                remote_path.push('.');
-            }
+            // An empty path means the login directory, which is not the root.
+            let base = match path.trim_end_matches('/') {
+                "" if path.starts_with('/') => "/".to_string(),
+                "" => String::new(),
+                base => format!("{base}/"),
+            };
+            let remote_path = match item {
+                Some(name) => format!("{base}{name}"),
+                None if sync_contents => format!("{base}."),
+                None => base,
+            };
             Ok(OsString::from(format!("{host}:{remote_path}")))
         }
         Location::Archive { .. } => Err(TransferExecutionError::InvalidPlan {
@@ -874,36 +890,114 @@ fn endpoint_arg(
 
 async fn run_rsync(
     args: &[OsString],
+    alias: Option<&str>,
     cancel: &AtomicBool,
-    completed: usize,
-    item: &str,
+    on_progress: &mut impl FnMut(TypedTransferProgress),
 ) -> Result<(), TransferExecutionError> {
-    let mut child = tokio::process::Command::new("rsync")
+    let mut command = tokio::process::Command::new("rsync");
+    if std::env::var_os("RSYNC_RSH").is_none() {
+        // ssh must report a missing key instead of prompting behind the TUI.
+        command.env("RSYNC_RSH", "ssh -oBatchMode=yes");
+    }
+    let mut child = command
         .args(args)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(io::Error::other("rsync output was not piped").into());
+    };
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut drain = tokio::spawn(drain_stderr(stderr, captured.clone()));
 
-    loop {
+    let mut buffer = [0_u8; 4096];
+    let mut line = Vec::new();
+    let mut stdout_open = true;
+    let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(TransferExecutionError::Cancelled { completed });
+            return Err(TransferExecutionError::Cancelled { completed: 0 });
         }
-
-        if let Some(status) = child.try_wait()? {
-            if status.success() {
-                return Ok(());
+        tokio::select! {
+            read = stdout.read(&mut buffer), if stdout_open => {
+                let read = read?;
+                stdout_open = read > 0;
+                for &byte in &buffer[..read] {
+                    if byte != b'\r' && byte != b'\n' {
+                        line.push(byte);
+                        continue;
+                    }
+                    if let Some(progress) = parse_rsync_progress(&line) {
+                        on_progress(progress);
+                    }
+                    line.clear();
+                }
             }
-            return Err(TransferExecutionError::RsyncFailed {
-                item: item.to_string(),
-                code: status.code(),
-            });
+            status = child.wait(), if !stdout_open => break status?,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
+    };
+    if status.success() {
+        drain.abort();
+        return Ok(());
+    }
+    // A ControlPersist master may keep stderr open; do not wait for it.
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut drain).await;
+    drain.abort();
+    let stderr = captured
+        .lock()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    Err(TransferExecutionError::RsyncFailed {
+        reason: rsync_failure(alias, &stderr, status.code()),
+    })
+}
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+/// One `--info=progress2` line: `  1234567  45%  10.00MB/s  0:00:01 (...)`.
+fn parse_rsync_progress(line: &[u8]) -> Option<TypedTransferProgress> {
+    let mut fields = std::str::from_utf8(line).ok()?.split_whitespace();
+    let completed: u64 = fields.next()?.parse().ok()?;
+    let percent: u64 = fields.next()?.strip_suffix('%')?.parse().ok()?;
+    Some(TypedTransferProgress::Bytes {
+        completed,
+        // rsync prints no total, only a whole percentage of it.
+        total: completed.saturating_mul(100).checked_div(percent),
+    })
+}
+
+/// The line that names the cause; rsync's own closing lines only repeat the code.
+fn rsync_failure(alias: Option<&str>, stderr: &str, code: Option<i32>) -> String {
+    let cause: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("rsync error:")
+                && !line.contains("connection unexpectedly closed")
+        })
+        .collect();
+    let exit = code.map_or_else(
+        || "rsync was killed".to_string(),
+        |code| format!("exit code {code}"),
+    );
+    // rsync reports a failed login as 255 or 12, so go by what ssh printed.
+    let from_ssh = cause.iter().any(|line| {
+        line.starts_with("ssh: ")
+            || line.contains("Host key verification failed")
+            || line.contains("Permission denied (publickey")
+            || line.contains("Permission denied (password")
+            || line.contains("Permission denied (keyboard")
+    });
+    match (alias, cause.last()) {
+        (Some(alias), _) if from_ssh => connect_failure(alias, &cause.join("\n"), &exit),
+        (_, Some(line)) => {
+            let line: String = line.chars().filter(|c| !c.is_control()).collect();
+            format!("{} ({exit})", line.trim_start_matches("rsync: "))
+        }
+        (_, None) => exit,
     }
 }
 
@@ -1123,7 +1217,7 @@ mod tests {
             s3_spec: None,
             webdav_spec: None,
         };
-        let args = build_rsync_args(&plan, Some("file.txt")).unwrap();
+        let args = build_rsync_args(&plan, &["file.txt".into()]).unwrap();
         let rendered = args
             .iter()
             .map(|arg| arg.to_string_lossy())
@@ -1136,7 +1230,91 @@ mod tests {
                 .any(|arg| arg.starts_with("--suffix=.arx-bak-"))
         );
         assert!(!rendered.iter().any(|arg| arg.as_ref() == "--delete"));
-        assert!(rendered.iter().any(|arg| arg.as_ref() == "prod:/dst"));
+        assert!(rendered.iter().any(|arg| arg.as_ref() == "prod:/dst/"));
+    }
+
+    #[test]
+    fn rsync_progress_line_becomes_bytes_with_a_total() {
+        assert_eq!(
+            parse_rsync_progress(b"     32768000  50%   31.17MB/s    0:00:01  "),
+            Some(TypedTransferProgress::Bytes {
+                completed: 32_768_000,
+                total: Some(65_536_000),
+            })
+        );
+        assert_eq!(
+            parse_rsync_progress(b"  0   0%    0.00kB/s    0:00:00"),
+            Some(TypedTransferProgress::Bytes {
+                completed: 0,
+                total: None,
+            })
+        );
+        assert_eq!(parse_rsync_progress(b"sending incremental file list"), None);
+    }
+
+    #[test]
+    fn rsync_failure_names_the_cause() {
+        let denied = "rsync: [sender] send_files failed to open \"/a\": Permission denied (13)\nrsync error: some files/attrs were not transferred (code 23) at main.c(1338) [sender=3.2.7]\n";
+        assert_eq!(
+            rsync_failure(Some("Prod"), denied, Some(23)),
+            "[sender] send_files failed to open \"/a\": Permission denied (13) (exit code 23)"
+        );
+        let missing = "bash: line 1: rsync: command not found\nrsync: connection unexpectedly closed (0 bytes received so far) [sender]\nrsync error: remote command not found (code 127) at io.c(232)\n";
+        assert!(
+            rsync_failure(Some("Prod"), missing, Some(127)).contains("rsync: command not found")
+        );
+        let key = "Host key verification failed.\r\nrsync: connection unexpectedly closed (0 bytes received so far) [sender]\nrsync error: unexplained error (code 255) at io.c(232)\n";
+        assert!(rsync_failure(Some("Prod"), key, Some(12)).contains("ssh Prod"));
+        assert_eq!(rsync_failure(None, "", Some(12)), "exit code 12");
+        assert_eq!(rsync_failure(None, "", None), "rsync was killed");
+    }
+
+    #[tokio::test]
+    async fn rsync_copies_the_selection_with_progress_and_reports_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("a"), vec![1; 300_000]).unwrap();
+        fs::write(src.join("b c"), vec![2; 100_000]).unwrap();
+        let plan = TransferPlan {
+            source: local(src),
+            destination: local(dst.clone()),
+            intent: TransferIntent::Copy,
+            method: TransferMethod::Rsync,
+            archive_spec: None,
+            s3_spec: None,
+            webdav_spec: None,
+        };
+        let run = async |names: &[String], seen: &mut Vec<TypedTransferProgress>| {
+            execute_transfer(
+                &plan,
+                names,
+                &ProviderRegistry::new(),
+                Arc::new(AtomicBool::new(false)),
+                crate::transfer_queue::PauseGate::disabled(),
+                |progress| seen.push(progress),
+            )
+            .await
+        };
+
+        let mut seen = Vec::new();
+        let outcome = run(&["a".into(), "b c".into()], &mut seen).await.unwrap();
+        assert_eq!((outcome.completed, outcome.total), (2, 2));
+        assert_eq!(fs::read(dst.join("b c")).unwrap().len(), 100_000);
+        assert_eq!(
+            seen.last(),
+            Some(&TypedTransferProgress::Bytes {
+                completed: 400_000,
+                total: Some(400_000),
+            })
+        );
+
+        let error = run(&["gone".into()], &mut seen).await.unwrap_err();
+        assert!(
+            error.to_string().contains("No such file or directory"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1201,6 +1379,15 @@ mod tests {
             .await,
             Err(TransferExecutionError::InvalidPlan { .. })
         ));
+    }
+
+    #[test]
+    fn remote_root_is_not_the_login_directory() {
+        let arg = |path, item| endpoint_arg(&sftp("h", path), item, false).unwrap();
+        assert_eq!(arg("/", None), "h:/");
+        assert_eq!(arg("/", Some("etc")), "h:/etc");
+        assert_eq!(arg("/srv/", Some("a")), "h:/srv/a");
+        assert_eq!(arg("", Some("a")), "h:a");
     }
 
     #[test]

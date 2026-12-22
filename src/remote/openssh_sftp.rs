@@ -189,7 +189,7 @@ impl OpenSshSftpConnection {
 const STDERR_LIMIT: usize = 8 * 1024;
 
 /// Read stderr to EOF, keeping only the first bytes.
-async fn drain_stderr(mut stderr: ChildStderr, captured: Arc<Mutex<Vec<u8>>>) {
+pub(crate) async fn drain_stderr(mut stderr: ChildStderr, captured: Arc<Mutex<Vec<u8>>>) {
     let mut buffer = [0u8; 1024];
     while let Ok(read) = stderr.read(&mut buffer).await {
         if read == 0 {
@@ -203,7 +203,7 @@ async fn drain_stderr(mut stderr: ChildStderr, captured: Arc<Mutex<Vec<u8>>>) {
 }
 
 /// Turn ssh's stderr into one line that says what to do next.
-fn connect_failure(alias: &str, stderr: &str, fallback: &str) -> String {
+pub(crate) fn connect_failure(alias: &str, stderr: &str, fallback: &str) -> String {
     if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
         return format!(
             "host key CHANGED - reinstalled server or attack; check it, then: ssh-keygen -R {alias}"

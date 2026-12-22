@@ -106,6 +106,19 @@ impl TuiTerminalSession<CrosstermTerminalOps> {
     pub(crate) fn enter() -> io::Result<Self> {
         Self::enter_with(CrosstermTerminalOps)
     }
+
+    /// A session that never touched the real terminal.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            ops: CrosstermTerminalOps,
+            raw_active: false,
+            alternate_active: false,
+            mouse_active: false,
+            mouse_cleanup_pending: false,
+            cursor_restore_pending: false,
+        }
+    }
 }
 
 impl<O: TerminalOps> TuiTerminalSession<O> {

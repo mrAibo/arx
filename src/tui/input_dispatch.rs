@@ -37,6 +37,9 @@ pub(super) async fn handle_event(
     key_router: &mut KeyRouter,
 ) -> io::Result<InputDispatchOutcome> {
     let mut entry_mutation = EntryMutation::None;
+    // Feedback stays until the next input, and so does an offered quit.
+    let previous = state.message.take();
+    state.quit_confirm = previous.as_deref() == Some(QUIT_PROMPT);
     if matches!(&event, Event::Key(_) | Event::Mouse(_)) {
         state.dismiss_session_callout();
     }

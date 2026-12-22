@@ -294,6 +294,8 @@ fn whoami_user() -> String {
 #[derive(Debug)]
 pub struct AppState {
     pub should_quit: bool,
+    /// The previous input asked to quit while jobs were running.
+    pub quit_confirm: bool,
     pub left: PaneState,
     pub right: PaneState,
     pub active: Pane,
@@ -452,6 +454,7 @@ impl Default for AppState {
         let bookmarks = vec![Location::Local(home.clone())];
         Self {
             should_quit: false,
+            quit_confirm: false,
             left: PaneState {
                 location: Location::Local(cwd),
                 cursor: 0,

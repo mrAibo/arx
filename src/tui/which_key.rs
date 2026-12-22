@@ -144,21 +144,4 @@ mod tests {
         assert!(production.contains("key_router.continuations(input_context)"));
         assert!(production.contains("action_meta(continuation.action)"));
     }
-
-    #[test]
-    fn parent_pending_resolution_consumes_before_legacy_matcher() {
-        let source = include_str!("input_dispatch.rs");
-        let pending = source
-            .find("KeyResolution::Pending =>")
-            .expect("parent Pending arm");
-        let consumed = source[pending..]
-            .find("flow: InputFlow::ContinueLoop")
-            .map(|offset| pending + offset)
-            .expect("Pending is consumed");
-        let legacy = source
-            .find("let pane = state.active_pane_mut();")
-            .expect("legacy matcher setup");
-
-        assert!(pending < consumed && consumed < legacy);
-    }
 }

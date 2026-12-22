@@ -516,7 +516,12 @@ impl TransferQueueRuntime {
                     JobEvent::Failed {
                         id: job_id.to_string(),
                         error: format!(
-                            "transfer failed after {attempts_started} attempt(s): {error}"
+                            "transfer failed{}: {error}",
+                            if attempts_started > 1 {
+                                format!(" after {attempts_started} attempts")
+                            } else {
+                                String::new()
+                            }
                         ),
                         result: None,
                     },

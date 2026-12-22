@@ -9,7 +9,8 @@ use arx::vfs::{EntryIdentity, ListedEntry};
 #[derive(Clone, PartialEq, Eq)]
 enum VisibleRowSelection {
     Parent,
-    Listed(EntryIdentity),
+    /// The name tells apart local and SFTP rows, which all share one identity.
+    Listed(EntryIdentity, String),
     LoadMore,
 }
 
@@ -37,7 +38,9 @@ fn selected_visible_row(
     .get(cursor)
     .map(|row| match row {
         VisiblePaneRow::Parent(_) => VisibleRowSelection::Parent,
-        VisiblePaneRow::Listed(listed) => VisibleRowSelection::Listed(listed.identity.clone()),
+        VisiblePaneRow::Listed(listed) => {
+            VisibleRowSelection::Listed(listed.identity.clone(), listed.entry.name.clone())
+        }
         VisiblePaneRow::LoadMore(_) => VisibleRowSelection::LoadMore,
     })
 }
@@ -67,8 +70,9 @@ fn visible_index_for_selection(
     .position(|row| match (selection, row) {
         (VisibleRowSelection::Parent, VisiblePaneRow::Parent(_))
         | (VisibleRowSelection::LoadMore, VisiblePaneRow::LoadMore(_)) => true,
-        (VisibleRowSelection::Listed(identity), VisiblePaneRow::Listed(listed)) => {
+        (VisibleRowSelection::Listed(identity, name), VisiblePaneRow::Listed(listed)) => {
             identity == &listed.identity
+                && (*identity != EntryIdentity::Other || name == &listed.entry.name)
         }
         _ => false,
     })
@@ -156,6 +160,26 @@ pub(super) fn apply_pane_load_response(
                 state.message = None;
             }
             let entries = normalize_entries(page.entries, state.show_hidden, state.sort_mode);
+            // A refresh must not slide another file under the cursor.
+            if response.purpose == PaneLoadPurpose::Refresh {
+                let (pane, old) = match response.pane {
+                    Pane::Left => (&state.left, &*left_entries),
+                    Pane::Right => (&state.right, &*right_entries),
+                };
+                let [cursor, split_cursor] = [pane.cursor, pane.split_cursor].map(|cursor| {
+                    selected_visible_row(state, response.pane, old, cursor)
+                        .and_then(|row| {
+                            visible_index_for_selection(state, response.pane, &entries, &row)
+                        })
+                        .unwrap_or(cursor)
+                });
+                let pane = match response.pane {
+                    Pane::Left => &mut state.left,
+                    Pane::Right => &mut state.right,
+                };
+                pane.cursor = cursor;
+                pane.split_cursor = split_cursor;
+            }
             let active = state.active == response.pane;
             match response.pane {
                 Pane::Left => {
@@ -176,7 +200,6 @@ pub(super) fn apply_pane_load_response(
                         state.left.split_cursor = 0;
                     }
                     *left_entries = entries;
-                    state.left.cursor = state.left.cursor.min(left_entries.len().saturating_sub(1));
                 }
                 Pane::Right => {
                     if response.purpose != PaneLoadPurpose::Refresh {
@@ -196,10 +219,6 @@ pub(super) fn apply_pane_load_response(
                         state.right.split_cursor = 0;
                     }
                     *right_entries = entries;
-                    state.right.cursor = state
-                        .right
-                        .cursor
-                        .min(right_entries.len().saturating_sub(1));
                 }
             }
             if response.purpose != PaneLoadPurpose::Refresh {
