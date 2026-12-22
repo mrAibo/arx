@@ -127,13 +127,18 @@ fn parse_config_file(path: &Path, seen: &mut BTreeSet<PathBuf>) -> DiscoveryResu
                 flush_entry(&mut hosts, &current_aliases, &current_entry);
                 current_aliases = value
                     .split_whitespace()
-                    .filter(|a| !a.contains('*') && !a.contains('?'))
-                    .map(|a| a.to_lowercase())
+                    .filter(|a| !a.contains(['*', '?', '!']))
+                    .map(str::to_string)
                     .collect();
                 current_entry = SshHostEntry {
                     managed,
                     ..Default::default()
                 };
+            }
+            // Conditional settings belong to no single alias.
+            "match" => {
+                flush_entry(&mut hosts, &current_aliases, &current_entry);
+                current_aliases.clear();
             }
             "hostname" => current_entry.hostname = Some(value),
             "user" => current_entry.user = Some(value),
@@ -158,7 +163,7 @@ fn parse_config_file(path: &Path, seen: &mut BTreeSet<PathBuf>) -> DiscoveryResu
                     for inc_path in paths {
                         let included = parse_config_file(&inc_path, seen)?;
                         for (a, e) in included {
-                            hosts.entry(a).or_insert(e);
+                            merge_entry(&mut hosts, &a, &e);
                         }
                     }
                 }
@@ -520,10 +525,9 @@ pub fn resolve_alias(alias: &str) -> (String, u16, String, Option<PathBuf>, Opti
         return effective;
     }
     let config = parse_ssh_config().unwrap_or_default();
-    let alias_lower = alias.to_lowercase();
     let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
 
-    if let Some(entry) = config.get(&alias_lower) {
+    if let Some(entry) = config.get(alias) {
         (
             entry.hostname.clone().unwrap_or_else(|| alias.to_string()),
             entry.port.unwrap_or(22),
@@ -541,10 +545,48 @@ fn flush_entry(
     aliases: &[String],
     entry: &SshHostEntry,
 ) {
-    if aliases.is_empty() || entry.hostname.is_none() {
-        return;
-    }
     for alias in aliases {
-        hosts.entry(alias.clone()).or_insert_with(|| entry.clone());
+        merge_entry(hosts, alias, entry);
+    }
+}
+
+/// OpenSSH rule: for every setting, the first value found wins. A block without
+/// HostName is still a host; ssh then connects to the alias itself.
+fn merge_entry(hosts: &mut BTreeMap<String, SshHostEntry>, alias: &str, entry: &SshHostEntry) {
+    let Some(known) = hosts.get_mut(alias) else {
+        hosts.insert(alias.to_string(), entry.clone());
+        return;
+    };
+    fn fill<T: Clone>(known: &mut Option<T>, new: &Option<T>) {
+        if known.is_none() {
+            known.clone_from(new);
+        }
+    }
+    fill(&mut known.hostname, &entry.hostname);
+    fill(&mut known.user, &entry.user);
+    fill(&mut known.port, &entry.port);
+    fill(&mut known.identity_file, &entry.identity_file);
+    fill(&mut known.proxy_jump, &entry.proxy_jump);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_keep_case_and_first_value_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(
+            &path,
+            "Host Prod\n  User first\nHost Prod other\n  User second\n  HostName 10.0.0.1\n\
+             Host bare\nMatch user x\n  HostName wrong\nHost * !no\n  Port 1\n",
+        )
+        .unwrap();
+        let hosts = parse_config_file(&path, &mut BTreeSet::new()).unwrap();
+        assert_eq!(hosts.keys().collect::<Vec<_>>(), ["Prod", "bare", "other"]);
+        assert_eq!(hosts["Prod"].user.as_deref(), Some("first"));
+        assert_eq!(hosts["Prod"].hostname.as_deref(), Some("10.0.0.1"));
+        assert_eq!(hosts["bare"].hostname, None);
     }
 }

@@ -901,6 +901,21 @@ impl AppState {
         entries
     }
 
+    /// Re-read every host source from disk; used after any change to them.
+    pub fn reload_ssh_hosts(&mut self) {
+        self.ssh_hosts = crate::remote::ssh_config_manager::list_managed_hosts()
+            .into_values()
+            .collect();
+        self.ssh_host_cursor = self
+            .ssh_host_cursor
+            .min(self.ssh_hosts.len().saturating_sub(1));
+        let (hosts, problem) = crate::remote::hosts_config::load_hosts();
+        self.hosts = hosts;
+        if let Some(problem) = problem {
+            self.message = Some(problem);
+        }
+    }
+
     /// Currently-viewed file path (if viewer is open).
     pub fn viewer_file_path(&self) -> Option<PathBuf> {
         match &self.active_pane().location {
@@ -966,9 +981,7 @@ pub fn confirm_pending_keygen(state: &mut AppState) {
                         crate::app::remove_generated_key_pair(&p);
                     }
                 }
-                state.ssh_hosts = crate::remote::ssh_config_manager::list_managed_hosts()
-                    .into_values()
-                    .collect();
+                state.reload_ssh_hosts();
             } else {
                 // Host vanished between the check above and the find; drop key.
                 crate::app::remove_generated_key_pair(&p);

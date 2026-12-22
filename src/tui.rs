@@ -119,10 +119,10 @@ async fn event_loop(
     let editor = DesktopService::resolve_editor(config.ui.editor.as_deref());
     let mut state = AppState {
         show_hidden: config.ui.show_hidden,
-        hosts: arx::remote::hosts_config::load_hosts(),
         menu: AppState::load_menu(),
         ..AppState::default()
     };
+    state.reload_ssh_hosts();
     let mut runtime = TuiRuntime::new(&mut state, &config);
     let mut mouse_ui = MouseUiState::default();
     let mut left_entries = Vec::new();
@@ -290,8 +290,7 @@ async fn event_loop(
                     });
                 }
                 if outcome.refresh_panes {
-                    schedule_pane_load(&runtime.pane_loader, &mut state, Pane::Left);
-                    schedule_pane_load(&runtime.pane_loader, &mut state, Pane::Right);
+                    refresh_idle_panes(&runtime.pane_loader, &mut state);
                 }
                 if let Some(ref mut term) = state.term {
                     term.drain();
@@ -434,6 +433,20 @@ fn schedule_active_pane_load(loader: &PaneLoader, state: &mut AppState) {
 fn schedule_both_pane_loads(loader: &PaneLoader, state: &mut AppState) {
     schedule_pane_load(loader, state, Pane::Left);
     schedule_pane_load(loader, state, Pane::Right);
+}
+
+/// Refresh both panes, but never replace a navigation that is still running:
+/// a newer load would silently cancel e.g. a server connection.
+fn refresh_idle_panes(loader: &PaneLoader, state: &mut AppState) {
+    for pane in [Pane::Left, Pane::Right] {
+        let navigating = state
+            .pending_pane_targets
+            .get(&pane)
+            .is_some_and(|(_, purpose)| *purpose != PaneLoadPurpose::Refresh);
+        if !navigating {
+            schedule_pane_load(loader, state, pane);
+        }
+    }
 }
 
 fn sort_entries(entries: &mut [ListedEntry], mode: SortMode) {
@@ -2014,19 +2027,7 @@ async fn execute_command_target(
             None
         }
         CommandTarget::Host { ssh_alias, path } => {
-            let active = state.active;
-            schedule_pane_navigation(
-                pane_loader,
-                state,
-                active,
-                Location::Sftp {
-                    host: ssh_alias,
-                    path,
-                },
-                PaneLoadPurpose::Navigate {
-                    remember_current: true,
-                },
-            );
+            hosts::connect(state, pane_loader, ssh_alias, path);
             None
         }
         // #7 review fix: interactive multiplexer attach NEVER returns an Effect
@@ -4290,7 +4291,7 @@ mod tests {
         assert_eq!(state.active_overlay(), Some(OverlayKind::Hosts));
         let text = hosts::empty_hosts_text();
         assert!(text.contains("~/.config/arx/hosts.toml"));
-        assert!(!text.contains("~/.ssh/config"));
+        assert!(text.contains("~/.ssh/config"));
     }
 
     fn workspace_entry(

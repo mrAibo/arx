@@ -147,6 +147,14 @@ pub(super) fn apply_pane_load_response(
     match response.result {
         Ok(page) => {
             state.pane_load_errors.remove(&response.pane);
+            // The "…" progress note is done; other messages stay.
+            if response.purpose != PaneLoadPurpose::Refresh
+                && state.message.as_deref().is_some_and(|message| {
+                    message.starts_with("Connecting to ") || message.starts_with("Opening ")
+                })
+            {
+                state.message = None;
+            }
             let entries = normalize_entries(page.entries, state.show_hidden, state.sort_mode);
             let active = state.active == response.pane;
             match response.pane {

@@ -261,6 +261,8 @@ default_path = "/home/aibo"
 
 Hosts use the user's OpenSSH configuration, including aliases, ProxyJump, IdentityFile, custom ports, host-key policy, and agent behavior.
 
+**F9** lists these entries together with every alias from `~/.ssh/config`; the file is only needed for a friendly name or a start folder. An entry connects by `ssh_alias` (default: `id`). If OpenSSH does not know that name and no `ssh_alias` is set, ARX connects to `user@hostname` on port 22; for another port, add the host to `~/.ssh/config` or with **F12**.
+
 ### `~/.config/arx/arx.menu`
 
 ```text

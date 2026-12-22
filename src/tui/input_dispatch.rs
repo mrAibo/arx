@@ -420,7 +420,7 @@ pub(super) async fn handle_event(
                         );
                         state.register_effect(EffectLane::GlobalProcess, id);
                     }
-                    schedule_both_pane_loads(pane_loader, &mut *state);
+                    refresh_idle_panes(pane_loader, &mut *state);
                     return Ok(InputDispatchOutcome {
                         flow: InputFlow::ContinueLoop,
                         entry_mutation: EntryMutation::None,
@@ -617,7 +617,7 @@ pub(super) async fn handle_event(
                 });
             }
 
-            if ssh_hosts::handle_key(&mut *state, key) {
+            if ssh_hosts::handle_key(&mut *state, key, pane_loader) {
                 return Ok(InputDispatchOutcome {
                     flow: InputFlow::ContinueLoop,
                     entry_mutation: EntryMutation::None,

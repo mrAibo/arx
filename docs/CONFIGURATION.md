@@ -58,7 +58,8 @@ stores or displays them. To generate a key, ARX shells out to `ssh-keygen`
 
 ### Managed-config rules
 
-- At most one `Include` line; never duplicated.
+- At most one ARX `Include` line, at the top of the file: below a `Host` block
+  OpenSSH would apply it to that block only.
 - First mutation of `~/.ssh/config` is backed up to `~/.ssh/config.arx-backup`.
 - External manual edits to either file remain supported; ARX re-reads on reload.
 - Collision with an unmanaged alias fails closed.
@@ -75,6 +76,7 @@ resync).
 
 | Key | Action |
 |-----|--------|
+| `Enter` | Connect the active pane to the selected host |
 | `A` | Add a host (form: Alias, HostName, User, Port, IdentityFile, ProxyJump, IdentitiesOnly) |
 | `E` | Edit the selected host (same form, pre-filled) |
 | `D` | Delete the selected ARX-managed host only |
@@ -83,6 +85,9 @@ resync).
 | `O` | Open `~/.ssh/config` in `$EDITOR`/`$VISUAL` (argument-safe, no shell interpolation) |
 | `Shift+O` | Open `~/.ssh/arx_hosts.conf` |
 | `R` | Reload from disk (sees external edits) |
+
+In the add/edit form every letter goes into the field: `Enter` saves, `Esc`
+cancels, `Tab`/arrows move, `Ctrl+T` tests the saved host, `Ctrl+K` generates a key.
 
 ### Generated keys — honest notes
 
