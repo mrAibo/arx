@@ -210,6 +210,11 @@ async fn event_loop(
                 &runtime.sync,
             )
         })?;
+        // Mouse rows are screen-relative; remember how far each list scrolled.
+        state.left.list_offset = left_list.offset();
+        state.left.split_list_offset = split_left_list.offset();
+        state.right.list_offset = right_list.offset();
+        state.right.split_list_offset = split_right_list.offset();
         // Drain terminal output if active
         if let Some(ref mut term) = state.term {
             term.drain();
@@ -1067,6 +1072,8 @@ fn render(
     let hint = if state.cmd_input {
         if let Some(prompt) = state.pending_quick_action_prompt.as_ref() {
             format!("{}{}_", prompt.label(), state.cmd)
+        } else if state.pending_mkdir_location.is_some() {
+            format!(" mkdir: {}_", state.cmd)
         } else {
             format!(" :{}_", state.cmd)
         }
@@ -1842,7 +1849,7 @@ async fn dispatch_ui_action(
         }
         Action::BeginSymlink => {
             if let Some(entry) = focused {
-                state.cmd = format!("ln -s '{}' ", entry.name);
+                state.cmd = format!("ln -s {} ", quick_actions::shell_quote(&entry.name));
                 state.cmd_input = true;
             }
         }
@@ -1852,7 +1859,7 @@ async fn dispatch_ui_action(
         }
         Action::BeginHardLink => {
             if let Some(entry) = focused {
-                state.cmd = format!("ln '{}' ", entry.name);
+                state.cmd = format!("ln {} ", quick_actions::shell_quote(&entry.name));
                 state.cmd_input = true;
             }
         }
@@ -5036,6 +5043,8 @@ mod tests {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             right: arx::app::PaneState {
                 location: Location::Local(PathBuf::from("/")),
@@ -5047,6 +5056,8 @@ mod tests {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             tab_switcher_cursor: 1,
             show_tab_switcher: true,
@@ -5666,22 +5677,10 @@ mod tests {
         );
     }
 
-    /// Mirror of the `KeyCode::F(6)` + SHIFT arm in `event_loop`.
+    /// Same row resolution as the BeginRename route, then the real function.
     fn shift_f6(state: &mut AppState, rows: &[VisiblePaneRow<'_>], cursor: usize) {
-        pin("if matches!(pane.location, Location::Local(_)) {");
-        pin("\"Rename is currently local-only\"");
-        let location = state.active_pane().location.clone();
-        if let Some(entry) = rows
-            .get(cursor)
-            .and_then(VisiblePaneRow::listed)
-            .map(|listed| &listed.entry)
-        {
-            if matches!(location, Location::Local(_)) {
-                state.cmd = format!("mv '{}' ", entry.name);
-                state.cmd_input = true;
-            } else {
-                state.message = Some("Rename is currently local-only".into());
-            }
+        if let Some(listed) = rows.get(cursor).and_then(VisiblePaneRow::listed) {
+            quick_actions::begin_rename(state, &listed.entry.name);
         }
     }
 
@@ -5823,7 +5822,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_f6_local_still_opens_rename_command() {
+    fn shift_f6_local_freezes_directory_and_name() {
         let location = Location::Local("/tmp/work".into());
         let mut state = state_at(location);
         let row = listed(file("note.txt"));
@@ -5832,7 +5831,14 @@ mod tests {
         shift_f6(&mut state, &rows, 0);
 
         assert!(state.cmd_input);
-        assert_eq!(state.cmd, "mv 'note.txt' ");
+        assert_eq!(state.cmd, "note.txt");
+        assert_eq!(
+            state.pending_quick_action_prompt,
+            Some(arx::app::QuickActionPrompt::Rename {
+                dir: "/tmp/work".into(),
+                name: "note.txt".into(),
+            })
+        );
         assert!(state.message.is_none());
     }
 

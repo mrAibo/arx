@@ -11,6 +11,8 @@ use crate::vfs::{ListedEntry, Location, RemoteEditProgressFn, RemoteEditSession}
 pub enum Effect {
     RunShellCapture {
         command: String,
+        /// Directory to run in; `None` keeps the ARX launch directory.
+        cwd: Option<PathBuf>,
     },
     SpawnShell {
         command: String,

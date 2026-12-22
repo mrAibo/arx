@@ -63,7 +63,10 @@ pub(super) fn handle_key(
                 let id = effect_dispatcher.dispatch(
                     EffectLane::GlobalProcess,
                     EffectScope::Global,
-                    Effect::RunShellCapture { command: cmd },
+                    Effect::RunShellCapture {
+                        command: cmd,
+                        cwd: state.active_pane().location.local_dir(),
+                    },
                 );
                 state.register_effect(EffectLane::GlobalProcess, id);
             }

@@ -1502,6 +1502,14 @@ impl fmt::Display for Location {
 }
 
 impl Location {
+    /// The directory of a local location; `None` for every other provider.
+    pub fn local_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Local(dir) => Some(dir.clone()),
+            _ => None,
+        }
+    }
+
     /// Which provider this location is served by.
     pub fn provider_id(&self) -> ProviderId {
         match self {

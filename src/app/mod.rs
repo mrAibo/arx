@@ -174,6 +174,9 @@ pub struct PaneState {
     pub split_ratio: u16,
     pub split_cursor: usize,
     pub split_active: bool,
+    /// First visible row of each subview, recorded after every render.
+    pub list_offset: usize,
+    pub split_list_offset: usize,
 }
 
 impl PaneState {
@@ -459,6 +462,8 @@ impl Default for AppState {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             right: PaneState {
                 location: Location::Local(home),
@@ -470,6 +475,8 @@ impl Default for AppState {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             active: Pane::Left,
             selected: BTreeSet::new(),
@@ -1199,6 +1206,8 @@ mod tests {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             right: crate::app::PaneState {
                 location: right.clone(),
@@ -1210,6 +1219,8 @@ mod tests {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             ..AppState::default()
         }

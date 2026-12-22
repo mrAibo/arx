@@ -16,22 +16,10 @@ pub(super) fn handle_action(
     match action {
         Action::Mkdir => {
             state.pending_quick_action_prompt = None;
-            let provider_id = state.active_pane().location.provider_id();
-            if provider_id == arx::vfs::ProviderId::Sftp {
-                // SFTP: use provider-backed mkdir via frozen location
-                state.pending_mkdir_location = Some(state.active_pane().location.clone());
-                state.cmd = String::new();
-                state.cmd_input = true;
-            } else if provider_id == arx::vfs::ProviderId::S3 {
-                // S3: freeze exact Location::S3 at prompt start; provider call on Enter.
-                state.pending_mkdir_location = Some(state.active_pane().location.clone());
-                state.cmd = String::new();
-                state.cmd_input = true;
-            } else {
-                // Local: keep existing shell-based mkdir (no regression)
-                state.cmd = "mkdir ".into();
-                state.cmd_input = true;
-            }
+            // Freeze the exact Location at prompt start; provider call on Enter.
+            state.pending_mkdir_location = Some(state.active_pane().location.clone());
+            state.cmd.clear();
+            state.cmd_input = true;
         }
         Action::Delete => {
             let names: Vec<String> = state
@@ -663,7 +651,7 @@ pub(super) fn submit_mkdir(
             }
         });
     } else {
-        // SFTP (and Local, if ever routed here): use mkdir_at
+        // Local and SFTP: use mkdir_at
         tokio::spawn(async move {
             let result = registry.mkdir_at(&loc, &name).await;
             match result {

@@ -719,6 +719,14 @@ async fn execute_native(
     let total = names.len();
     let mut completed = 0;
 
+    if intent == TransferIntent::Move {
+        // Report any conflict before the first item moves.
+        let (dst, names) = (dst.clone(), names.to_vec());
+        tokio::task::spawn_blocking(move || LocalFs::ensure_absent(&dst, &names))
+            .await
+            .map_err(|error| TransferExecutionError::Worker(error.to_string()))??;
+    }
+
     for name in names {
         pause.checkpoint().await;
         ensure_not_cancelled(&cancel, completed)?;

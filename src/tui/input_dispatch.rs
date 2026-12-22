@@ -69,6 +69,14 @@ pub(super) async fn handle_event(
                     entry_mutation: EntryMutation::None,
                 });
             }
+            // An open prompt belongs to the pane it was started from: a click must
+            // not switch panes underneath it.
+            if state.cmd_input {
+                return Ok(InputDispatchOutcome {
+                    flow: InputFlow::ContinueLoop,
+                    entry_mutation: EntryMutation::None,
+                });
+            }
             match mouse::classify(state, mouse) {
                 mouse::MouseRoute::Ignore => {}
                 mouse::MouseRoute::CommandBar { action, available } => {
@@ -517,7 +525,10 @@ pub(super) async fn handle_event(
                                 let id = effect_dispatcher.dispatch(
                                     EffectLane::GlobalProcess,
                                     EffectScope::Global,
-                                    Effect::RunShellCapture { command },
+                                    Effect::RunShellCapture {
+                                        command,
+                                        cwd: state.active_pane().location.local_dir(),
+                                    },
                                 );
                                 state.register_effect(EffectLane::GlobalProcess, id);
                                 state.message = Some("Command started…".into());
@@ -821,7 +832,10 @@ pub(super) async fn handle_event(
                 // Alt+/ : recursive file search
                 browser_input::BrowserRoute::BeginRecursiveSearch => {
                     if let Location::Local(dir) = &state.active_pane().location {
-                        state.cmd = format!("find {} -name ''", dir.display());
+                        state.cmd = format!(
+                            "find {} -name ''",
+                            quick_actions::shell_quote(&dir.to_string_lossy())
+                        );
                         state.cmd_input = true;
                     }
                 }
@@ -947,18 +961,12 @@ pub(super) async fn handle_event(
                 }
                 // Shift+F6: rename file under cursor (local-only)
                 browser_input::BrowserRoute::BeginRename => {
-                    let pane = state.active_pane();
                     if let Some(entry) = visible_rows
                         .get(cursor)
                         .and_then(VisiblePaneRow::listed)
                         .map(|listed| &listed.entry)
                     {
-                        if matches!(pane.location, Location::Local(_)) {
-                            state.cmd = format!("mv '{}' ", entry.name);
-                            state.cmd_input = true;
-                        } else {
-                            state.message = Some("Rename is currently local-only".into());
-                        }
+                        quick_actions::begin_rename(&mut *state, &entry.name);
                     }
                 }
                 // Ctrl+A: file attributes (permissions/owner)

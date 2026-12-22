@@ -420,9 +420,14 @@ impl ProcessService {
 
     pub async fn execute(effect: Effect) -> EffectEvent {
         match effect {
-            Effect::RunShellCapture { command } => {
+            Effect::RunShellCapture { command, cwd } => {
                 let label = format!("shell: {command}");
-                match Command::new("sh").arg("-c").arg(&command).output().await {
+                let mut shell = Command::new("sh");
+                shell.arg("-c").arg(&command);
+                if let Some(cwd) = cwd {
+                    shell.current_dir(cwd);
+                }
+                match shell.output().await {
                     Ok(output) => EffectEvent::ShellCaptured {
                         command,
                         success: output.status.success(),
@@ -754,6 +759,21 @@ mod tests {
                 "server exited unexpectedly"
             ));
             assert!(!tmux_nonzero_means_no_sessions(""));
+        }
+
+        #[tokio::test]
+        async fn shell_capture_runs_in_the_requested_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let event = ProcessService::execute(Effect::RunShellCapture {
+                command: "touch made-here".into(),
+                cwd: Some(dir.path().to_path_buf()),
+            })
+            .await;
+            assert!(matches!(
+                event,
+                EffectEvent::ShellCaptured { success: true, .. }
+            ));
+            assert!(dir.path().join("made-here").exists());
         }
 
         #[tokio::test]

@@ -165,6 +165,12 @@ pub(super) fn apply_effect_event(state: &mut AppState, lane: EffectLane, event: 
                     quick_actions::display_safe_text(path.to_string_lossy().as_ref())
                 ));
             }
+            Ok(QuickActionOutcome::Renamed { path }) => {
+                state.message = Some(format!(
+                    "Renamed to {}",
+                    quick_actions::display_safe_text(path.to_string_lossy().as_ref())
+                ));
+            }
             Ok(QuickActionOutcome::Compressed { path, entries }) => {
                 state.message = Some(format!(
                     "Created {} from {entries} entr{}",
@@ -295,6 +301,7 @@ pub(super) fn handle_effect_response(
     } else {
         None
     };
+    let shell_finished = matches!(&response.event, EffectEvent::ShellCaptured { .. });
     let remote_terminal = response.lane == EffectLane::RemoteEdit
         && !matches!(&response.event, EffectEvent::Downloaded { .. });
 
@@ -302,6 +309,19 @@ pub(super) fn handle_effect_response(
     apply_effect_event(state, response.lane, response.event);
     if remote_terminal {
         state.pending_remote_edit_origin = None;
+    }
+
+    // A shell command may have changed any local directory.
+    if shell_finished {
+        for pane in [Pane::Left, Pane::Right] {
+            let location = match pane {
+                Pane::Left => &state.left.location,
+                Pane::Right => &state.right.location,
+            };
+            if matches!(location, Location::Local(_)) {
+                schedule_pane_load(pane_loader, state, pane);
+            }
+        }
     }
 
     if let Some((pane, location)) = refresh_origin

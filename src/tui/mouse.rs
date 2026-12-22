@@ -188,7 +188,15 @@ pub(super) fn classify(state: &AppState, mouse: MouseEvent) -> MouseRoute {
     else {
         return MouseRoute::Ignore;
     };
-    let row = mouse.row.saturating_sub(section_rect.y + 1) as usize;
+    let offset = match section {
+        SplitSection::Primary => pane_state.list_offset,
+        SplitSection::Secondary => pane_state.split_list_offset,
+    };
+    let row = mouse.row.saturating_sub(section_rect.y + 1) as usize + offset;
+    // The bottom border and the wrapped Brief mode have no row under the
+    // pointer; guessing one there would act on a different file.
+    let no_row = mouse.row + 1 >= section_rect.y + section_rect.height
+        || state.panel_mode == PanelMode::Brief;
 
     // #10: wheel over the viewer stays viewer-owned regardless of position;
     // otherwise it becomes a pane scroll for the pane under the pointer.
@@ -199,6 +207,7 @@ pub(super) fn classify(state: &AppState, mouse: MouseEvent) -> MouseRoute {
         MouseEventKind::ScrollUp if !state.viewer_content.is_empty() => MouseRoute::ViewerScrollUp,
         MouseEventKind::ScrollDown => MouseRoute::PaneScrollDown { pane, section },
         MouseEventKind::ScrollUp => MouseRoute::PaneScrollUp { pane, section },
+        _ if no_row => MouseRoute::Ignore,
         // #16 review fix: anchor (raw pointer, for popup placement) is kept
         // SEPARATE from target_row (section-relative listing index).
         MouseEventKind::Down(MouseButton::Right) => MouseRoute::ContextMenu {
@@ -347,6 +356,33 @@ mod tests {
                 row: 0,
             }
         );
+    }
+
+    #[test]
+    fn scrolled_list_maps_pointer_to_the_visible_row() {
+        let mut state = state();
+        state.left.list_offset = 17;
+        assert_eq!(
+            classify(
+                &state,
+                mouse(MouseEventKind::Down(MouseButton::Left), 11, 8)
+            ),
+            MouseRoute::ActivatePaneRow {
+                pane: Pane::Left,
+                section: SplitSection::Primary,
+                row: 19,
+            }
+        );
+    }
+
+    #[test]
+    fn bottom_border_and_brief_mode_have_no_row() {
+        let mut state = state();
+        let press = MouseEventKind::Down(MouseButton::Right);
+        assert_eq!(classify(&state, mouse(press, 11, 14)), MouseRoute::Ignore);
+        assert_ne!(classify(&state, mouse(press, 11, 13)), MouseRoute::Ignore);
+        state.panel_mode = PanelMode::Brief;
+        assert_eq!(classify(&state, mouse(press, 11, 8)), MouseRoute::Ignore);
     }
 
     #[test]

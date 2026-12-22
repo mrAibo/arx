@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::vfs::CancellationFlag;
+use crate::vfs::{CancellationFlag, local::LocalFs};
 
 const HASH_BUFFER_BYTES: usize = 1024 * 1024;
 const TAR_STDERR_LIMIT: usize = 4096;
@@ -16,6 +16,7 @@ pub enum QuickActionKind {
     Sha256,
     Touch,
     CompressTarGz,
+    Rename,
 }
 
 impl QuickActionKind {
@@ -24,6 +25,7 @@ impl QuickActionKind {
             Self::Sha256 => "SHA-256",
             Self::Touch => "Touch file",
             Self::CompressTarGz => "Compress to tar.gz",
+            Self::Rename => "Rename",
         }
     }
 }
@@ -43,6 +45,11 @@ pub enum QuickActionRequest {
         names: Vec<String>,
         output_name: String,
     },
+    Rename {
+        dir: PathBuf,
+        name: String,
+        new_name: String,
+    },
 }
 
 impl QuickActionRequest {
@@ -51,6 +58,7 @@ impl QuickActionRequest {
             Self::Sha256 { .. } => QuickActionKind::Sha256,
             Self::Touch { .. } => QuickActionKind::Touch,
             Self::CompressTarGz { .. } => QuickActionKind::CompressTarGz,
+            Self::Rename { .. } => QuickActionKind::Rename,
         }
     }
 }
@@ -73,6 +81,9 @@ pub enum QuickActionOutcome {
     Compressed {
         path: PathBuf,
         entries: usize,
+    },
+    Renamed {
+        path: PathBuf,
     },
 }
 
@@ -155,6 +166,11 @@ impl QuickActionService {
                 names,
                 output_name,
             } => Self::compress_tar_gz_local(dir, names, output_name, cancellation).await,
+            QuickActionRequest::Rename {
+                dir,
+                name,
+                new_name,
+            } => Self::rename_local(dir, name, new_name).await,
         };
         result.map_err(|error| error.into_failure(kind))
     }
@@ -224,6 +240,23 @@ impl QuickActionService {
             }
             file.sync_all()?;
             Ok(QuickActionOutcome::Touched { path })
+        })
+        .await
+        .map_err(|error| QuickActionError::Worker(error.to_string()))?
+    }
+
+    async fn rename_local(
+        dir: PathBuf,
+        name: String,
+        new_name: String,
+    ) -> Result<QuickActionOutcome, QuickActionError> {
+        validate_child_name(&name)?;
+        validate_child_name(&new_name)?;
+        tokio::task::spawn_blocking(move || {
+            LocalFs::rename_entry(&dir, &name, &new_name)?;
+            Ok(QuickActionOutcome::Renamed {
+                path: dir.join(new_name),
+            })
         })
         .await
         .map_err(|error| QuickActionError::Worker(error.to_string()))?
