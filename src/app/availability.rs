@@ -429,15 +429,6 @@ pub(crate) fn default_action_availability(id: ActionId, ctx: &ActionContext) -> 
                 reason: "Owner changes are currently local-only".into(),
             }
         }
-        // S3 selection is identity-unsafe while selection state is name-based:
-        // two S3 rows can share a display name. Fail closed until provider
-        // identity selection exists.
-        ActionId::ToggleSelect if ctx.active_provider == ProviderId::S3 => {
-            ActionAvailability::Disabled {
-                reason: "S3 selection not enabled until provider identity selection is available"
-                    .into(),
-            }
-        }
         // Workspace compare/sync is identity-unsafe and not yet implemented
         // for S3 panes (no exact-entry seam, unsafe name-based selection).
         // Block the setup/execution actions whenever either pane is S3.
@@ -988,8 +979,7 @@ mod tests {
     }
 
     // ── S3-26A: hypothetical S3 capability set of ONLY {List} ──
-    // S3 may list but must not expose transfer, mutation, workspace sync,
-    // or identity-unsafe selection.
+    // S3 may list but must not expose transfer, mutation or workspace sync.
 
     /// Active provider S3 with List-only capabilities and a Local passive pane.
     fn s3_list_context() -> ActionContext {
@@ -1030,15 +1020,6 @@ mod tests {
         let ctx = s3_list_context();
         assert!(matches!(
             action_availability(ActionId::Delete, &ctx),
-            ActionAvailability::Disabled { .. }
-        ));
-    }
-
-    #[test]
-    fn s3_list_only_select_disabled() {
-        let ctx = s3_list_context();
-        assert!(matches!(
-            action_availability(ActionId::ToggleSelect, &ctx),
             ActionAvailability::Disabled { .. }
         ));
     }

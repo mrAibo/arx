@@ -447,7 +447,7 @@ async fn quit_asks_once_while_a_job_is_running() {
 // ---- selection ------------------------------------------------------------
 
 #[tokio::test]
-async fn direct_selection_works_everywhere_except_s3() {
+async fn direct_selection_works_on_every_provider() {
     let s3 = Location::S3 {
         target: "acc".into(),
         bucket: Some("bucket".into()),
@@ -462,26 +462,22 @@ async fn direct_selection_works_everywhere_except_s3() {
         inner_path: String::new(),
     };
     let local = Location::Local("/tmp/work".into());
-    for (location, allowed) in [(s3, false), (sftp, true), (archive, true), (local, true)] {
-        let refusal = "Selection by name is not supported for S3";
-
+    for location in [s3, sftp, archive, local] {
         let mut ui = Ui::at(location.clone(), &["a.txt", "b.txt"]).await;
         ui.text("*").await;
-        assert_eq!(ui.selected(), if allowed { 2 } else { 0 }, "{location:?}");
-        assert_eq!(ui.message() == refusal, !allowed);
+        assert_eq!(ui.selected(), 2, "{location:?}");
 
         let mut ui = Ui::at(location.clone(), &["a.txt", "b.txt"]).await;
         ui.text("+a*").await;
         ui.key(KeyCode::Enter).await;
-        assert_eq!(ui.selected(), usize::from(allowed), "{location:?}");
-        assert_eq!(ui.message() == refusal, !allowed);
+        assert_eq!(ui.selected(), 1, "{location:?}");
         assert!(ui.state.filter.is_empty());
 
         let mut ui = Ui::at(location.clone(), &["a.txt", "b.txt"]).await;
         let row = ui.screen().iter().position(|line| line.contains("a.txt"));
         let drag = MouseEventKind::Drag(MouseButton::Left);
         ui.mouse(drag, 5, row.unwrap() as u16, false).await;
-        assert_eq!(ui.selected(), usize::from(allowed), "{location:?}");
+        assert_eq!(ui.selected(), 1, "{location:?}");
     }
 }
 
@@ -658,6 +654,6 @@ async fn copy_into_an_empty_s3_bucket_queues_every_selected_file() {
     ui.right.clear();
     ui.text("*").await;
     ui.key(KeyCode::F(5)).await;
-    assert_eq!(ui.message(), "Copy queued (3 files)");
+    assert_eq!(ui.message(), "Copy queued (3 items)");
     assert_eq!(ui.runtime.job_manager.snapshot().len(), 3);
 }

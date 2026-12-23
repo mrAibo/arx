@@ -1,7 +1,13 @@
 use crate::vfs::{Entry, EntryKind};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+const COPY_CHUNK: u64 = 4 * 1024 * 1024;
+
+/// Called with the size of every copied chunk; an error stops the copy.
+type OnChunk<'a> = &'a mut dyn FnMut(u64) -> io::Result<()>;
 
 /// Local filesystem backend.
 pub struct LocalFs;
@@ -67,6 +73,17 @@ impl LocalFs {
     /// The copy is staged next to the destination first, so a failed copy never
     /// touches an existing file. An overwritten entry is kept as `*.arx-bak`.
     pub fn copy_files(src_dir: &Path, dst_dir: &Path, names: &[String]) -> io::Result<usize> {
+        Self::copy_files_with(src_dir, dst_dir, names, &mut |_| Ok(()))
+    }
+
+    /// `copy_files` that reports every copied chunk; an error from `on_chunk`
+    /// stops the copy and leaves the destination untouched.
+    pub fn copy_files_with(
+        src_dir: &Path,
+        dst_dir: &Path,
+        names: &[String],
+        on_chunk: OnChunk<'_>,
+    ) -> io::Result<usize> {
         for name in names {
             // A selected symlink is copied as the file/dir it points to.
             let src = fs::canonicalize(src_dir.join(name))?;
@@ -77,7 +94,7 @@ impl LocalFs {
                     format!("source and destination are the same: {}", dst.display()),
                 ));
             }
-            let (_stage, staged) = stage_copy(&src, dst_dir)?;
+            let (_stage, staged) = stage_copy(&src, dst_dir, on_chunk)?;
             if !entry_exists(&dst)? {
                 fs::rename(&staged, &dst)?;
                 continue;
@@ -124,11 +141,56 @@ impl LocalFs {
     /// Move named files/dirs (copy+delete across devices). Never replaces an
     /// existing entry: any conflict fails before the first item is moved.
     pub fn move_files(src_dir: &Path, dst_dir: &Path, names: &[String]) -> io::Result<usize> {
+        Self::move_files_with(src_dir, dst_dir, names, &mut |_| Ok(()))
+    }
+
+    /// `move_files` with `on_chunk` as in `copy_files_with`.
+    pub fn move_files_with(
+        src_dir: &Path,
+        dst_dir: &Path,
+        names: &[String],
+        on_chunk: OnChunk<'_>,
+    ) -> io::Result<usize> {
         Self::ensure_absent(dst_dir, names)?;
         for name in names {
-            move_entry(&src_dir.join(name), &dst_dir.join(name))?;
+            move_entry(&src_dir.join(name), &dst_dir.join(name), on_chunk)?;
         }
         Ok(names.len())
+    }
+
+    /// Bytes a copy or move of `names` has to read. A move within one disk
+    /// reads none. Unreadable entries count as 0; the copy itself reports them.
+    pub fn bytes_to_copy(src_dir: &Path, dst_dir: &Path, names: &[String], is_move: bool) -> u64 {
+        let disk = |path: &Path| fs::metadata(path).map(|meta| meta.dev()).ok();
+        if is_move && disk(src_dir) == disk(dst_dir) {
+            return 0;
+        }
+        let mut pending: Vec<PathBuf> = names.iter().map(|name| src_dir.join(name)).collect();
+        if !is_move {
+            // A selected symlink is copied as the file/dir it points to.
+            pending.retain_mut(|path| match fs::canonicalize(&path) {
+                Ok(real) => {
+                    *path = real;
+                    true
+                }
+                Err(_) => false,
+            });
+        }
+        let mut total = 0;
+        while let Some(path) = pending.pop() {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => total += meta.len(),
+                Ok(meta) if meta.is_dir() => pending.extend(
+                    fs::read_dir(&path)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|entry| entry.path()),
+                ),
+                _ => {}
+            }
+        }
+        total
     }
 
     /// Move files to trash (~/.local/share/Trash) instead of permanent delete.
@@ -189,7 +251,7 @@ fn trash_into(base: &Path, dir: &Path, names: &[String]) -> io::Result<usize> {
             chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
         );
         let (to, info_file) = reserve_trash_name(&trash_files, &trash_info, name, &info)?;
-        if let Err(error) = move_entry(&from, &to) {
+        if let Err(error) = move_entry(&from, &to, &mut |_| Ok(())) {
             // Keep the info file when a complete copy did reach the trash.
             if !entry_exists(&to)? {
                 let _ = fs::remove_file(&info_file);
@@ -226,13 +288,13 @@ fn reserve_trash_name(
 }
 
 /// Rename, falling back to copy+delete across devices. `dst` must be free.
-fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
+fn move_entry(src: &Path, dst: &Path, on_chunk: OnChunk<'_>) -> io::Result<()> {
     match fs::rename(src, dst) {
         Err(error) if error.raw_os_error() == Some(18) => {} // EXDEV
         result => return result,
     }
     let parent = dst.parent().unwrap_or(Path::new("/"));
-    let (_stage, staged) = stage_copy(src, parent)?;
+    let (_stage, staged) = stage_copy(src, parent, on_chunk)?;
     fs::rename(&staged, dst)?;
     if fs::symlink_metadata(src)?.is_dir() {
         fs::remove_dir_all(src)
@@ -243,7 +305,11 @@ fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Copy `src` completely into a temporary folder inside `dst_dir`. The folder is
 /// removed on drop, so a failed or partial copy leaves nothing behind.
-fn stage_copy(src: &Path, dst_dir: &Path) -> io::Result<(tempfile::TempDir, PathBuf)> {
+fn stage_copy(
+    src: &Path,
+    dst_dir: &Path,
+    on_chunk: OnChunk<'_>,
+) -> io::Result<(tempfile::TempDir, PathBuf)> {
     if fs::symlink_metadata(src)?.is_dir()
         && fs::canonicalize(dst_dir)?.starts_with(fs::canonicalize(src)?)
     {
@@ -256,12 +322,12 @@ fn stage_copy(src: &Path, dst_dir: &Path) -> io::Result<(tempfile::TempDir, Path
         .prefix(".arx-copy-")
         .tempdir_in(dst_dir)?;
     let staged = stage.path().join("item");
-    copy_tree(src, &staged)?;
+    copy_tree(src, &staged, on_chunk)?;
     Ok((stage, staged))
 }
 
 /// Recursive copy that keeps symlinks as symlinks, so link loops cannot recurse.
-fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_tree(src: &Path, dst: &Path, on_chunk: OnChunk<'_>) -> io::Result<()> {
     let kind = fs::symlink_metadata(src)?.file_type();
     if kind.is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)
@@ -269,11 +335,11 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
         fs::create_dir(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()), on_chunk)?;
         }
         Ok(())
     } else if kind.is_file() {
-        fs::copy(src, dst).map(|_| ())
+        copy_file(src, dst, on_chunk)
     } else {
         // Opening a FIFO or device would block or read forever.
         Err(io::Error::new(
@@ -281,6 +347,25 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
             format!("cannot copy special file: {}", src.display()),
         ))
     }
+}
+
+/// `fs::copy` in chunks. The standard library still lets the kernel copy each
+/// chunk, so large files stay fast and disks that can share data still do.
+fn copy_file(src: &Path, dst: &Path, on_chunk: OnChunk<'_>) -> io::Result<()> {
+    let mut from = fs::File::open(src)?;
+    let mut to = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
+    loop {
+        let copied = io::copy(&mut (&mut from).take(COPY_CHUNK), &mut to)?;
+        on_chunk(copied)?;
+        if copied == 0 {
+            break;
+        }
+    }
+    to.set_permissions(from.metadata()?.permissions())
 }
 
 // ── VfsProvider impl (Provider Registry) ──
@@ -500,5 +585,39 @@ mod tests {
 
         trash_into(base.path(), &root, &names(&["gone"])).unwrap_err();
         assert!(!base.path().join("info/gone.trashinfo").exists());
+    }
+
+    #[test]
+    fn copy_reports_every_byte_and_stops_on_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let names = ["dir".to_string()];
+        let data: Vec<u8> = (0..COPY_CHUNK + 5).map(|i| (i % 251) as u8).collect();
+        fs::create_dir(src.path().join("dir")).unwrap();
+        let file = src.path().join("dir/f");
+        fs::write(&file, &data).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+
+        let stop = &mut |_| Err(io::Error::from(io::ErrorKind::Interrupted));
+        let error = LocalFs::copy_files_with(src.path(), dst.path(), &names, stop).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
+
+        let mut seen = 0;
+        let count = &mut |bytes| {
+            seen += bytes;
+            Ok(())
+        };
+        LocalFs::copy_files_with(src.path(), dst.path(), &names, count).unwrap();
+        let copy = dst.path().join("dir/f");
+        assert_eq!(fs::read(&copy).unwrap(), data);
+        assert_eq!(
+            copy.metadata().unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(seen, data.len() as u64);
+        let total = |is_move| LocalFs::bytes_to_copy(src.path(), dst.path(), &names, is_move);
+        assert_eq!((total(false), total(true)), (seen, 0));
     }
 }

@@ -34,6 +34,7 @@ Release workflow `51350416568` validated and published the tar.gz, DEB, RPM, and
 - **Typed local Quick Actions:** SHA-256, Touch, Compress-to-tar.gz plus mkdir/chmod/symlink surface.
 - **Archives:** nested archive browsing, bounded exact-member F3 preview, and safe one-focused-regular-member Archive → Local F5 extraction. Archive editing and archive mutation remain unsupported.
 - **S3:** AWS S3 + MinIO supported paths; Moto emulated; exact object and bounded bucket/prefix inspector shipped in v0.23.0; Cloudflare R2 / Wasabi remain unverified best-effort targets.
+- **S3 folders (merged after v0.26.0, not released yet):** F5 copies selected files and whole folders Local↔S3, one job per item; an existing destination is refused, and a failed or cancelled folder copy leaves nothing behind.
 - **WebDAV interoperability:** Apache mod_dav, Nextcloud 34.0.2-apache, and ownCloud 11.0.0 physically accepted through Basic auth.
 - **WebDAV Local↔remote recursive operations:** recursive WebDAV→Local download, Local→WebDAV upload, safe bounded recursive delete foundation, and one-job multi-root Local↔WebDAV F5 Copy.
 - **Released v0.25.0 WebDAV transaction surface:** one-root recursive same/cross-target WebDAV→WebDAV Copy; multi-root recursive WebDAV Delete; one-root verified same/cross-target WebDAV→WebDAV Move through copy → verify → frozen-source delete.

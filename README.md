@@ -116,7 +116,7 @@ arx
 |---|---|
 | **F3** | View — Local full preview; bounded SFTP/S3/WebDAV preview; bounded archive-member preview |
 | **F4** | Edit — Local editor; SFTP conflict-safe text edit; Archive/S3/WebDAV disabled |
-| **F5** | Copy/extract — Local↔Local, Local↔SFTP, Local→S3 selected files, S3→Local single object, Local↔WebDAV file/tree copy; one focused regular archive member extracts safely to Local; WebDAV↔Local supports multiple selected sibling roots; WebDAV→WebDAV supports one exact recursive collection copied to one new same-target/cross-target root |
+| **F5** | Copy/extract — Local↔Local, Local↔SFTP, Local↔S3 selected files and whole folders, Local↔WebDAV file/tree copy; one focused regular archive member extracts safely to Local; WebDAV↔Local supports multiple selected sibling roots; WebDAV→WebDAV supports one exact recursive collection copied to one new same-target/cross-target root |
 | **F6** | Move — Local↔Local product path; S3 disabled; WebDAV→WebDAV supports one exact collection through verified copy → revalidate → frozen-source delete, same-target or cross-target |
 | **F7** | Create directory — Local/SFTP, S3 prefix marker, WebDAV MKCOL |
 | **F8** | Delete — Local trash; confirmed SFTP delete; exact S3 object / proven-empty marker delete; WebDAV supports safe bounded recursive delete for one or more exact selected collection roots |

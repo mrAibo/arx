@@ -71,9 +71,13 @@ fn status(runtime: &TransferQueueRuntime, id: &str) -> JobStatus {
     runtime.manager().get(id).unwrap().status
 }
 
-fn item_progress(runtime: &TransferQueueRuntime, id: &str) -> (usize, usize) {
+fn byte_progress(runtime: &TransferQueueRuntime, id: &str) -> (u64, u64) {
     match runtime.manager().get(id).unwrap().progress {
-        JobProgress::Generic(Progress::Items { done, total }) => (done, total),
+        JobProgress::Generic(Progress::Bytes {
+            done,
+            total: Some(total),
+            ..
+        }) => (done, total),
         JobProgress::Generic(Progress::Indeterminate) => (0, 0),
         other => panic!("unexpected Local transfer progress: {other:?}"),
     }
@@ -169,7 +173,7 @@ async fn p1_p12_real_local_transfer_queue_acceptance() {
     wait_until(
         || {
             ids[..2].iter().all(|id| {
-                let (done, total) = item_progress(&runtime, id);
+                let (done, total) = byte_progress(&runtime, id);
                 status(&runtime, id) == JobStatus::Running && done > 0 && done < total
             })
         },
@@ -177,8 +181,8 @@ async fn p1_p12_real_local_transfer_queue_acceptance() {
     )
     .await;
     let overlap = [
-        item_progress(&runtime, &ids[0]),
-        item_progress(&runtime, &ids[1]),
+        byte_progress(&runtime, &ids[0]),
+        byte_progress(&runtime, &ids[1]),
     ];
     let summary = runtime.summary();
     assert_eq!((summary.running, summary.waiting), (2, 1));
@@ -199,7 +203,7 @@ async fn p1_p12_real_local_transfer_queue_acceptance() {
         || {
             let third = status(&runtime, &ids[2]);
             matches!(third, JobStatus::Running | JobStatus::Completed)
-                && item_progress(&runtime, &ids[2]).0 > 0
+                && byte_progress(&runtime, &ids[2]).0 > 0
         },
         "third worker starts after cancelled slot frees",
     )
@@ -207,7 +211,7 @@ async fn p1_p12_real_local_transfer_queue_acceptance() {
     println!(
         "P2 PASS third transitioned Pending->Running/Completed after first={:?}; third_progress={:?}",
         status(&runtime, &ids[0]),
-        item_progress(&runtime, &ids[2])
+        byte_progress(&runtime, &ids[2])
     );
     wait_until(
         || status(&runtime, &ids[1]) == JobStatus::Completed,
@@ -233,13 +237,13 @@ async fn p1_p12_real_local_transfer_queue_acceptance() {
         .unwrap();
     wait_until(
         || {
-            let (done, total) = item_progress(&runtime, &id);
+            let (done, total) = byte_progress(&runtime, &id);
             status(&runtime, &id) == JobStatus::Running && done > 0 && done < total
         },
         "copy enters measurable in-flight state",
     )
     .await;
-    let before_pause = item_progress(&runtime, &id);
+    let before_pause = byte_progress(&runtime, &id);
     assert_eq!(
         runtime.request_pause(&id),
         Ok(PauseAction::AwaitSafeCheckpoint)
@@ -260,23 +264,24 @@ async fn p1_p12_real_local_transfer_queue_acceptance() {
         "pause reaches a real executor checkpoint",
     )
     .await;
-    let paused_1 = item_progress(&runtime, &id);
+    let paused_1 = byte_progress(&runtime, &id);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let paused_2 = item_progress(&runtime, &id);
+    let paused_2 = byte_progress(&runtime, &id);
     assert_eq!(paused_1, paused_2);
     assert_eq!(runtime.manager().snapshot().len(), 1);
     assert_eq!(runtime.manager().snapshot()[0].id, id);
     runtime.resume(&id).unwrap();
     assert_eq!(status(&runtime, &id), JobStatus::Running);
-    let resumed = item_progress(&runtime, &id);
+    let resumed = byte_progress(&runtime, &id);
     assert!(resumed.0 >= paused_2.0, "resume must not reset progress");
     wait_until(
         || status(&runtime, &id) == JobStatus::Completed,
         "resumed worker completes",
     )
     .await;
-    let final_progress = item_progress(&runtime, &id);
-    assert_eq!(final_progress, (FILES, FILES));
+    let final_progress = byte_progress(&runtime, &id);
+    let total = (FILES * BYTES) as u64;
+    assert_eq!(final_progress, (total, total));
     assert_eq!(
         runtime.manager().get(&id).unwrap().progress.percent(),
         Some(100)
@@ -318,7 +323,7 @@ async fn p1_p12_real_local_transfer_queue_acceptance() {
         .enqueue(local_copy_plan(&source, &paused_destination), names)
         .unwrap();
     wait_until(
-        || item_progress(&runtime, &active).0 > 0 && item_progress(&runtime, &paused).0 > 0,
+        || byte_progress(&runtime, &active).0 > 0 && byte_progress(&runtime, &paused).0 > 0,
         "both shutdown-test workers make real progress",
     )
     .await;
