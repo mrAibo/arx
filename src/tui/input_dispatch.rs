@@ -244,9 +244,7 @@ pub(super) async fn handle_event(
                         } else {
                             state.right.location.clone()
                         };
-                        if !matches!(location, Location::S3 { .. }) {
-                            state.toggle_selection(pane, &location, &entry.name);
-                        }
+                        state.toggle_selection(pane, &location, &entry.name);
                     }
                 }
                 // #10 fix: rendered rows are VisiblePaneRow (Parent/Listed/
@@ -433,25 +431,20 @@ pub(super) async fn handle_event(
                         if state.glob_input && !state.filter.is_empty() {
                             let active = state.active;
                             let location = state.active_pane().location.clone();
-                            if !matches!(location, Location::S3 { .. }) {
-                                let rows = if state.active == Pane::Left {
-                                    &left_visible
-                                } else {
-                                    &right_visible
-                                };
-                                for e in rows.iter().filter_map(VisiblePaneRow::listed) {
-                                    if !state.is_selected(active, &location, &e.entry.name) {
-                                        state.toggle_selection(active, &location, &e.entry.name);
-                                    }
-                                }
-                                state.message = Some(format!(
-                                    "Selected {}",
-                                    state.selection_count(active, &location)
-                                ));
+                            let rows = if state.active == Pane::Left {
+                                &left_visible
                             } else {
-                                state.message =
-                                    Some("Selection by name is not supported for S3".into());
+                                &right_visible
+                            };
+                            for e in rows.iter().filter_map(VisiblePaneRow::listed) {
+                                if !state.is_selected(active, &location, &e.entry.name) {
+                                    state.toggle_selection(active, &location, &e.entry.name);
+                                }
                             }
+                            state.message = Some(format!(
+                                "Selected {}",
+                                state.selection_count(active, &location)
+                            ));
                             state.filter.clear();
                         } else if state.go_input && !state.filter.is_empty() {
                             // Navigate to typed path
@@ -1041,26 +1034,22 @@ pub(super) async fn handle_event(
                     });
                     schedule_both_pane_loads(pane_loader, &mut *state);
                 }
-                // *: invert selection on visible entries (local/SFTP/archive only)
+                // *: invert selection on visible entries
                 browser_input::BrowserRoute::InvertSelection => {
                     let active = state.active;
                     let location = state.active_pane().location.clone();
-                    if !matches!(location, Location::S3 { .. }) {
-                        let rows = if state.active == Pane::Left {
-                            &left_visible
-                        } else {
-                            &right_visible
-                        };
-                        for e in rows.iter().filter_map(VisiblePaneRow::listed) {
-                            state.toggle_selection(active, &location, &e.entry.name);
-                        }
-                        state.message = Some(format!(
-                            "Selected {}",
-                            state.selection_count(active, &location)
-                        ));
+                    let rows = if state.active == Pane::Left {
+                        &left_visible
                     } else {
-                        state.message = Some("Selection by name is not supported for S3".into());
+                        &right_visible
+                    };
+                    for e in rows.iter().filter_map(VisiblePaneRow::listed) {
+                        state.toggle_selection(active, &location, &e.entry.name);
                     }
+                    state.message = Some(format!(
+                        "Selected {}",
+                        state.selection_count(active, &location)
+                    ));
                 }
                 // +: enter glob-select mode (uses filter buffer)
                 browser_input::BrowserRoute::BeginGlob => {
@@ -1467,10 +1456,6 @@ fn range_select(
     } else {
         state.right.location.clone()
     };
-    // Provider selection policy unchanged (#10 does not broaden S3 rules).
-    if matches!(location, Location::S3 { .. }) {
-        return;
-    }
 
     // #16: anchor comes from the CLICKED section before the target commits.
     let anchor = section_cursor(state, pane, section);

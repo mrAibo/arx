@@ -7,6 +7,7 @@ pub mod sftp_copy;
 // ponytail: S3 cores land in S3-34/37; seam only until then
 pub mod s3_download;
 pub mod s3_multipart;
+pub(crate) mod s3_tree;
 pub mod s3_upload;
 pub mod webdav_batch;
 pub mod webdav_move;
@@ -15,6 +16,7 @@ pub mod webdav_transfer;
 pub use self::executor::TransferOutcome;
 pub use self::webdav_transfer::WebDavOverwritePolicy;
 
+use crate::vfs::s3::S3PrefixRef;
 use crate::vfs::{
     Capability, CapabilitySet, EntryIdentity, EntryKind, ListedEntry, Location, ProviderId,
     S3ObjectRef, WebDavObjectRef, archive::ArchiveMemberRef, validate_child_name,
@@ -135,6 +137,28 @@ pub enum S3TransferSpec {
         source: S3ObjectRef,
         local_destination: PathBuf,
     },
+    /// A whole folder; the destination must not exist yet.
+    UploadTree {
+        local_source: PathBuf,
+        destination: S3PrefixRef,
+    },
+    /// Everything below a prefix; the destination must not exist yet.
+    DownloadTree {
+        source: S3PrefixRef,
+        local_destination: PathBuf,
+    },
+}
+
+impl S3TransferSpec {
+    /// The configured S3 server this transfer talks to.
+    pub fn target(&self) -> &str {
+        match self {
+            Self::UploadOne { destination, .. } => &destination.target,
+            Self::DownloadOne { source, .. } => &source.target,
+            Self::UploadTree { destination, .. } => &destination.target,
+            Self::DownloadTree { source, .. } => &source.target,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

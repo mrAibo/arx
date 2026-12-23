@@ -311,6 +311,46 @@ impl S3Provider {
         Ok(())
     }
 
+    /// Every key and size below `folder`, stopping after `limit` keys or when
+    /// `cancel` is set (the caller checks it).
+    pub(crate) async fn list_keys(
+        &self,
+        folder: &S3PrefixRef,
+        limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<Vec<(String, u64)>> {
+        let client = self.client().await?;
+        let mut keys = Vec::new();
+        let mut token: Option<String> = None;
+        while keys.len() < limit && !cancel.load(std::sync::atomic::Ordering::Acquire) {
+            let page = client
+                .list_objects_v2()
+                .bucket(&folder.bucket)
+                .prefix(&folder.prefix)
+                .max_keys((limit - keys.len()).min(1000) as i32)
+                .set_continuation_token(token.clone())
+                .send()
+                .await
+                .map_err(|_| io::Error::other("S3 ListObjectsV2 request failed"))?;
+            for object in page.contents() {
+                let (Some(key), Some(size)) = (object.key(), object.size()) else {
+                    return Err(io::Error::other("S3 listed an object without key or size"));
+                };
+                keys.push((key.to_string(), size.max(0) as u64));
+            }
+            let next = next_list_objects_v2_continuation(
+                token.as_deref(),
+                page.is_truncated(),
+                page.next_continuation_token(),
+            )?;
+            match next {
+                Some(next) => token = Some(next.token),
+                None => break,
+            }
+        }
+        Ok(keys)
+    }
+
     /// Bounded empty prefix-marker proof (S3-58P).
     ///
     /// Proves the exact prefix is an empty directory marker by issuing ONE

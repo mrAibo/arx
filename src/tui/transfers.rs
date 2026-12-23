@@ -1,24 +1,68 @@
 use super::*;
 
-/// Download: the listed `S3ObjectRef` is the sole authority for bucket and key;
+/// The exact S3 rows an action applies to: the selection, or the focused row.
+///
+/// Selection remembers names, and S3 can hold an object and a folder with the
+/// same name. Such a pair is refused rather than guessed.
+pub(super) fn s3_rows<'a>(
+    selected: &[String],
+    focused: Option<&'a ListedEntry>,
+    listed: &[&'a ListedEntry],
+) -> Result<Vec<&'a ListedEntry>, String> {
+    if selected.is_empty() {
+        return focused
+            .map(|row| vec![row])
+            .ok_or_else(|| "Select an S3 object or folder first".into());
+    }
+    selected
+        .iter()
+        .map(|name| {
+            let mut rows = listed.iter().filter(|row| row.entry.name == *name);
+            match (rows.next(), rows.next()) {
+                (Some(row), None) => Ok(*row),
+                (None, _) => Err(format!("{name} is no longer listed; review the selection")),
+                _ => Err(format!(
+                    "{name} is both a file and a folder here; unselect it and use it on its own"
+                )),
+            }
+        })
+        .collect()
+}
+
+/// Download: the listed identity is the sole authority for bucket and key;
 /// the display name is never used to address S3.
 fn build_s3_download_spec(
     s3_listed: &ListedEntry,
     local_dir: &std::path::Path,
 ) -> Result<arx::transfer::S3TransferSpec, String> {
-    let EntryIdentity::S3Object(source) = &s3_listed.identity else {
-        return Err("Copy supports a single S3 object only".into());
+    let local = |object: &arx::vfs::s3::S3ObjectRef| {
+        let basename = object.key.rsplit('/').next().unwrap_or(&object.key);
+        arx::transfer::s3_download_local_name(object, basename)
+            .map(|name| local_dir.join(name))
+            .map_err(|e| e.to_string())
     };
-    let basename = source.key.rsplit('/').next().unwrap_or(&source.key);
-    let local_name =
-        arx::transfer::s3_download_local_name(source, basename).map_err(|e| e.to_string())?;
-    Ok(arx::transfer::S3TransferSpec::DownloadOne {
-        source: source.clone(),
-        local_destination: local_dir.join(local_name),
-    })
+    match &s3_listed.identity {
+        EntryIdentity::S3Object(source) => Ok(arx::transfer::S3TransferSpec::DownloadOne {
+            source: source.clone(),
+            local_destination: local(source)?,
+        }),
+        EntryIdentity::S3Prefix(source) => Ok(arx::transfer::S3TransferSpec::DownloadTree {
+            source: source.clone(),
+            local_destination: local(&arx::vfs::s3::S3ObjectRef {
+                target: source.target.clone(),
+                bucket: source.bucket.clone(),
+                key: source
+                    .prefix
+                    .strip_suffix('/')
+                    .unwrap_or(&source.prefix)
+                    .into(),
+            })?,
+        }),
+        _ => Err("Open a bucket and pick files or folders to copy".into()),
+    }
 }
 
-/// Upload: one spec per named file into the folder the S3 pane shows, which may
+/// Upload: one spec per named file or folder into the folder the S3 pane shows, which may
 /// be empty. Nothing is built unless every name can be uploaded.
 fn build_s3_upload_specs(
     registry: &ProviderRegistry,
@@ -47,15 +91,24 @@ fn build_s3_upload_specs(
                 .iter()
                 .find(|row| row.entry.name == *name)
                 .ok_or_else(|| format!("{name} is no longer listed; review the selection"))?;
-            if row.entry.kind == EntryKind::Directory {
-                return Err(format!("S3 copy takes files only: {name} is a directory"));
-            }
             let destination =
                 arx::transfer::s3_upload_destination_ref(target, &bucket, prefix, name)
                     .map_err(|e| e.to_string())?;
-            Ok(arx::transfer::S3TransferSpec::UploadOne {
-                local_source: local_dir.join(name),
-                destination,
+            let local_source = local_dir.join(name);
+            Ok(if row.entry.kind == EntryKind::Directory {
+                arx::transfer::S3TransferSpec::UploadTree {
+                    local_source,
+                    destination: arx::vfs::s3::S3PrefixRef {
+                        target: destination.target,
+                        bucket: destination.bucket,
+                        prefix: destination.key + "/",
+                    },
+                }
+            } else {
+                arx::transfer::S3TransferSpec::UploadOne {
+                    local_source,
+                    destination,
+                }
             })
         })
         .collect()
@@ -146,12 +199,15 @@ pub(super) fn handle_action(
                     None
                 };
 
-            // S3: one spec, and so one job, per file.
+            // S3: one spec, and so one job, per file or folder.
             let s3_specs = match (&src_loc, &dst_loc) {
-                (Location::S3 { .. }, Location::Local(dir)) => match focused_listed {
-                    Some(listed) => build_s3_download_spec(listed, dir).map(|spec| vec![spec]),
-                    None => Err("Focus an S3 object to copy".into()),
-                },
+                (Location::S3 { .. }, Location::Local(dir)) => {
+                    s3_rows(&selected_names, focused_listed, active_listed).and_then(|rows| {
+                        rows.into_iter()
+                            .map(|row| build_s3_download_spec(row, dir))
+                            .collect()
+                    })
+                }
                 (Location::Local(dir), Location::S3 { .. }) => {
                     build_s3_upload_specs(&state.registry, &dst_loc, dir, &names, active_listed)
                 }
@@ -248,7 +304,7 @@ pub(super) fn handle_action(
             state.jobs = sync.jobs.snapshot();
             state.message = Some(match count {
                 1 => format!("Copy queued ({queued})"),
-                _ => format!("Copy queued ({count} files)"),
+                _ => format!("Copy queued ({count} items)"),
             });
             state.clear_selection();
             true
@@ -438,8 +494,51 @@ mod tests {
             [upload("a.txt", "bound", "a.txt")]
         );
         assert!(build("account", None, "", &["a.txt"]).is_err());
-        assert!(build("account", Some("bk"), "", &["a.txt", "sub"]).is_err());
+        assert_eq!(
+            build("account", Some("bk"), "p", &["sub"]).unwrap(),
+            [S3TransferSpec::UploadTree {
+                local_source: PathBuf::from("/src/sub"),
+                destination: arx::vfs::s3::S3PrefixRef {
+                    target: "account".into(),
+                    bucket: "bk".into(),
+                    prefix: "p/sub/".into(),
+                },
+            }]
+        );
         assert!(build("account", Some("bk"), "", &["gone"]).is_err());
+    }
+
+    #[test]
+    fn s3_selection_resolves_to_exact_rows() {
+        let object = |key: &str, name: &str| ListedEntry {
+            identity: EntryIdentity::S3Object(arx::vfs::s3::S3ObjectRef {
+                target: "t".into(),
+                bucket: "bk".into(),
+                key: key.into(),
+            }),
+            ..local_row(name, EntryKind::File)
+        };
+        let folder = ListedEntry {
+            identity: EntryIdentity::S3Prefix(arx::vfs::s3::S3PrefixRef {
+                target: "t".into(),
+                bucket: "bk".into(),
+                prefix: "p/same/".into(),
+            }),
+            ..local_row("same", EntryKind::Directory)
+        };
+        let (one, same) = (object("p/one", "one"), object("p/same", "same"));
+        let listed = [&one, &same, &folder];
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(s3_rows(&names(&["one"]), None, &listed).unwrap(), [&one]);
+        assert_eq!(s3_rows(&[], Some(&folder), &listed).unwrap(), [&folder]);
+        assert!(s3_rows(&names(&["same"]), None, &listed).is_err());
+        assert!(s3_rows(&names(&["gone"]), Some(&one), &listed).is_err());
+        assert!(matches!(
+            build_s3_download_spec(&folder, &PathBuf::from("/dst")).unwrap(),
+            S3TransferSpec::DownloadTree { source, local_destination }
+                if source.prefix == "p/same/" && local_destination.ends_with("dst/same")
+        ));
     }
 
     // Download: source is the frozen ref verbatim — key never reconstructed.
@@ -535,7 +634,7 @@ mod tests {
 
         assert_eq!(
             build_s3_download_spec(&listed, &PathBuf::from("/local/dst")),
-            Err("Copy supports a single S3 object only".into())
+            Err("Open a bucket and pick files or folders to copy".into())
         );
     }
 

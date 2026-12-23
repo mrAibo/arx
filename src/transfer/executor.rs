@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,7 @@ use crate::vfs::{Location, ProviderRegistry, local::LocalFs, webdav::WebDavProvi
 
 use super::archive_extract;
 use super::s3_download;
+use super::s3_tree;
 use super::s3_upload;
 use super::webdav_move::{MoveTreeFailure, move_tree as webdav_move_tree};
 use super::webdav_transfer::{
@@ -108,6 +109,23 @@ impl From<io::Error> for TransferExecutionError {
             source,
             disposition: crate::transfer_queue::RetryDisposition::NeverRetry,
         }
+    }
+}
+
+/// Preserve a typed disposition already carried inside the io::Error (e.g.
+/// RecoveryRequired from a failed multipart abort). Genuine io errors stay
+/// fail-closed as AmbiguousMutation (never blind-replayed).
+pub(crate) fn classify_upload_error(error: io::Error) -> TransferExecutionError {
+    let typed = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<TransferExecutionError>())
+        .map(TransferExecutionError::retry_disposition);
+    match typed {
+        Some(disposition) => TransferExecutionError::Io {
+            source: error,
+            disposition,
+        },
+        None => TransferExecutionError::ambiguous(error),
     }
 }
 
@@ -262,18 +280,7 @@ async fn execute_webdav_batch_item(
                 &mut discard_progress,
             )
             .await
-            .map_err(|error| {
-                match error
-                    .get_ref()
-                    .and_then(|inner| inner.downcast_ref::<TransferExecutionError>())
-                {
-                    Some(typed) => TransferExecutionError::Io {
-                        disposition: typed.retry_disposition(),
-                        source: error,
-                    },
-                    None => TransferExecutionError::ambiguous(error),
-                }
-            })?;
+            .map_err(classify_upload_error)?;
         }
         WebDavTransferSpec::UploadTree { .. } => {
             webdav_upload_tree(provider, spec, cancel, pause, &mut discard_progress)
@@ -449,17 +456,14 @@ pub async fn execute_transfer(
                         method: plan.method,
                         reason: "S3 transfer plan missing frozen spec".into(),
                     })?;
-            let target = match spec {
-                S3TransferSpec::UploadOne { destination, .. } => &destination.target,
-                S3TransferSpec::DownloadOne { source, .. } => &source.target,
-            };
-            let provider = registry.s3_provider_for_transfer(target).map_err(|e| {
-                TransferExecutionError::InvalidPlan {
+            let provider = registry
+                .s3_provider_for_transfer(spec.target())
+                .map_err(|e| TransferExecutionError::InvalidPlan {
                     method: TransferMethod::S3,
                     reason: e.to_string(),
-                }
-            })?;
+                })?;
             // ponytail: spec is the sole identity authority; names unused for S3
+            let mut files = 1;
             match spec {
                 S3TransferSpec::UploadOne { .. } => {
                     s3_upload::upload_one(
@@ -470,25 +474,7 @@ pub async fn execute_transfer(
                         &mut on_progress,
                     )
                     .await
-                    .map_err(|e| {
-                        // Preserve a typed disposition already carried inside the
-                        // io::Error (e.g. RecoveryRequired from a failed multipart
-                        // abort). Genuine io errors stay fail-closed as
-                        // AmbiguousMutation (never blind-replayed).
-                        match e
-                            .get_ref()
-                            .and_then(|inner| inner.downcast_ref::<TransferExecutionError>())
-                        {
-                            Some(te) => {
-                                let disposition = te.retry_disposition();
-                                TransferExecutionError::Io {
-                                    source: e,
-                                    disposition,
-                                }
-                            }
-                            None => TransferExecutionError::ambiguous(e),
-                        }
-                    })?;
+                    .map_err(classify_upload_error)?;
                 }
                 S3TransferSpec::DownloadOne { .. } => {
                     // The current download core returns plain io::Error across
@@ -506,10 +492,38 @@ pub async fn execute_transfer(
                     )
                     .await?;
                 }
+                S3TransferSpec::UploadTree {
+                    local_source,
+                    destination,
+                } => {
+                    files = s3_tree::upload_tree(
+                        &provider,
+                        local_source,
+                        destination,
+                        cancel,
+                        pause,
+                        &mut on_progress,
+                    )
+                    .await?;
+                }
+                S3TransferSpec::DownloadTree {
+                    source,
+                    local_destination,
+                } => {
+                    files = s3_tree::download_tree(
+                        &provider,
+                        source,
+                        local_destination,
+                        cancel,
+                        pause,
+                        &mut on_progress,
+                    )
+                    .await?;
+                }
             }
             Ok(TransferOutcome {
-                completed: 1,
-                total: 1,
+                completed: files,
+                total: files,
             })
         }
         TransferMethod::WebDav => {
@@ -608,25 +622,7 @@ pub async fn execute_transfer(
                         &mut on_progress,
                     )
                     .await
-                    .map_err(|e| {
-                        // Preserve a typed disposition already carried inside the
-                        // io::Error (e.g. RecoveryRequired from a failed multipart
-                        // abort). Genuine io errors stay fail-closed as
-                        // AmbiguousMutation (never blind-replayed).
-                        match e
-                            .get_ref()
-                            .and_then(|inner| inner.downcast_ref::<TransferExecutionError>())
-                        {
-                            Some(te) => {
-                                let disposition = te.retry_disposition();
-                                TransferExecutionError::Io {
-                                    source: e,
-                                    disposition,
-                                }
-                            }
-                            None => TransferExecutionError::ambiguous(e),
-                        }
-                    })?;
+                    .map_err(classify_upload_error)?;
                 }
                 WebDavTransferSpec::UploadTree { .. } => {
                     let items = webdav_upload_tree(
@@ -719,42 +715,90 @@ async fn execute_native(
     let src = src.clone();
     let dst = dst.clone();
     let intent = plan.intent;
+    if intent == TransferIntent::Synchronize {
+        return Err(TransferExecutionError::InvalidPlan {
+            method: TransferMethod::Native,
+            reason: "native synchronization is not implemented".into(),
+        });
+    }
+    let worker = |error: tokio::task::JoinError| TransferExecutionError::Worker(error.to_string());
+
+    // Bytes to copy, or 0 when there are none: a move within one disk is a
+    // rename. One job must keep one progress unit, so this is decided first.
+    let total_bytes = {
+        let (src, dst, names) = (src.clone(), dst.clone(), names.to_vec());
+        tokio::task::spawn_blocking(move || -> io::Result<u64> {
+            if intent == TransferIntent::Move {
+                // Report any conflict before the first item moves.
+                LocalFs::ensure_absent(&dst, &names)?;
+            }
+            Ok(LocalFs::bytes_to_copy(
+                &src,
+                &dst,
+                &names,
+                intent == TransferIntent::Move,
+            ))
+        })
+        .await
+        .map_err(worker)??
+    };
+
     let total = names.len();
     let mut completed = 0;
+    let copied = Arc::new(AtomicU64::new(0));
+    let bytes = |copied: &AtomicU64| {
+        let done = copied.load(Ordering::Relaxed);
+        TypedTransferProgress::Bytes {
+            completed: done,
+            // Files may grow while they are being copied.
+            total: Some(total_bytes.max(done)),
+        }
+    };
 
-    if intent == TransferIntent::Move {
-        // Report any conflict before the first item moves.
-        let (dst, names) = (dst.clone(), names.to_vec());
-        tokio::task::spawn_blocking(move || LocalFs::ensure_absent(&dst, &names))
-            .await
-            .map_err(|error| TransferExecutionError::Worker(error.to_string()))??;
-    }
-
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
     for name in names {
         pause.checkpoint().await;
         ensure_not_cancelled(&cancel, completed)?;
-        let src = src.clone();
-        let dst = dst.clone();
-        let name = name.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let one = [name];
-            match intent {
-                TransferIntent::Copy => LocalFs::copy_files(&src, &dst, &one).map(|_| ()),
-                TransferIntent::Move => LocalFs::move_files(&src, &dst, &one).map(|_| ()),
-                TransferIntent::Synchronize => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "native synchronization is not implemented",
-                )),
+        let (src, dst, one) = (src.clone(), dst.clone(), [name.clone()]);
+        let runtime = tokio::runtime::Handle::current();
+        let (pause, stop, count) = (pause.clone(), cancel.clone(), copied.clone());
+        let mut work = tokio::task::spawn_blocking(move || {
+            // Runs after every chunk: count it, then honour pause and cancel.
+            let mut on_chunk = |bytes| {
+                count.fetch_add(bytes, Ordering::Relaxed);
+                runtime.block_on(pause.checkpoint());
+                if stop.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                Ok(())
+            };
+            if intent == TransferIntent::Move {
+                LocalFs::move_files_with(&src, &dst, &one, &mut on_chunk)
+            } else {
+                LocalFs::copy_files_with(&src, &dst, &one, &mut on_chunk)
             }
-        })
-        .await
-        .map_err(|error| TransferExecutionError::Worker(error.to_string()))??;
+        });
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result.map_err(worker)?,
+                _ = tick.tick(), if total_bytes > 0 => on_progress(bytes(&copied)),
+            }
+        };
+        if let Err(error) = result {
+            if error.kind() == io::ErrorKind::Interrupted {
+                ensure_not_cancelled(&cancel, completed)?;
+            }
+            return Err(error.into());
+        }
 
         completed += 1;
-        on_progress(TypedTransferProgress::Items {
-            completed: completed as u64,
-            total: Some(total as u64),
+        on_progress(if total_bytes > 0 {
+            bytes(&copied)
+        } else {
+            TypedTransferProgress::Items {
+                completed: completed as u64,
+                total: Some(total as u64),
+            }
         });
     }
 
@@ -1135,6 +1179,46 @@ mod tests {
             cancelled.retry_disposition(),
             crate::transfer_queue::RetryDisposition::NeverRetry
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_inside_a_large_local_copy_leaves_nothing() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        // Sparse, so the size costs no disk space on the source side.
+        let size = 2 * 1024 * 1024 * 1024;
+        let file = fs::File::create(src.path().join("big")).unwrap();
+        file.set_len(size).unwrap();
+
+        let plan = TransferPlan {
+            source: local(src.path().to_path_buf()),
+            destination: local(dst.path().to_path_buf()),
+            intent: TransferIntent::Copy,
+            method: TransferMethod::Native,
+            archive_spec: None,
+            s3_spec: None,
+            webdav_spec: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let result = execute_transfer(
+            &plan,
+            &["big".to_string()],
+            &ProviderRegistry::new(),
+            cancel,
+            crate::transfer_queue::PauseGate::disabled(),
+            // The first report comes before the copy can finish.
+            move |event| {
+                assert_eq!(event.total(), Some(size));
+                stop.store(true, Ordering::Release);
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(TransferExecutionError::Cancelled { completed: 0 })
+        ));
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

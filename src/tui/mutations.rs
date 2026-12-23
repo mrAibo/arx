@@ -2,6 +2,84 @@ use super::*;
 use arx::services::{MutationError, MutationService};
 use ratatui::{Frame, layout::Rect};
 
+fn s3_delete_target(row: &ListedEntry) -> Result<arx::vfs::RemoteDeleteTarget, String> {
+    let path = match &row.identity {
+        EntryIdentity::S3Object(object) => object.key.clone(),
+        EntryIdentity::S3Prefix(folder) => folder.prefix.clone(),
+        _ => return Err("Deleting a bucket is not supported".into()),
+    };
+    Ok(arx::vfs::RemoteDeleteTarget {
+        name: row.entry.name.clone(),
+        kind: row.entry.kind,
+        path,
+    })
+}
+
+/// Check every confirmed target again right before the first one is deleted.
+async fn check_delete_targets(
+    registry: &arx::vfs::ProviderRegistry,
+    location: &Location,
+    targets: &[arx::vfs::RemoteDeleteTarget],
+) -> Result<(), String> {
+    // S3 targets are exact keys. A folder is deleted only while it is an empty
+    // marker (one zero-byte object equal to the prefix).
+    if let Location::S3 { .. } = location {
+        for target in targets.iter().filter(|t| t.kind == EntryKind::Directory) {
+            match registry
+                .prove_empty_s3_prefix_at(location, &target.path)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "S3 prefix '{}' is not an empty marker. Recursive prefix delete is not supported. Nothing was deleted.",
+                        target.name
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Cannot verify S3 prefix '{}' is empty: {e}. Nothing was deleted.",
+                        target.name
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let (provider, parent_path) = registry
+        .provider_for_location(location)
+        .map_err(|e| format!("Cannot access location: {e}"))?;
+    let fresh_listing = provider
+        .list_async(&parent_path)
+        .await
+        .map_err(|e| format!("Cannot re-list directory: {e}"))?;
+    for target in targets {
+        let name = &target.name;
+        let Some(entry) = fresh_listing.iter().find(|e| e.name == *name) else {
+            return Err(format!(
+                "Remote contents changed: '{name}' no longer exists. Review selection."
+            ));
+        };
+        if entry.kind != target.kind {
+            return Err(format!(
+                "Remote contents changed: '{name}' type changed. Review selection."
+            ));
+        }
+        if entry.kind == EntryKind::Directory {
+            let children = provider.list_async(&target.path).await.map_err(|e| {
+                format!("Cannot verify that remote directory '{name}' is empty: {e}. Nothing was deleted.")
+            })?;
+            if !children.is_empty() {
+                return Err(format!(
+                    "Recursive remote delete is not supported: '{name}' is not empty"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_action(
     state: &mut AppState,
@@ -94,41 +172,28 @@ pub(super) fn handle_action(
                 return true;
             }
 
-            // S3: freeze plan for confirmation (no mutation yet). Key is derived
-            // from the frozen Location prefix + selected name — no dependency on
-            // the (currently deferred) S3 listing path. A trailing-slash name is
-            // a prefix marker (Directory); everything else is a File object.
-            if let arx::vfs::Location::S3 { prefix, .. } = &state.active_pane().location {
-                let targets: Vec<arx::vfs::RemoteDeleteTarget> = names
-                    .iter()
-                    .map(|name| {
-                        if name.ends_with('/') {
-                            arx::vfs::RemoteDeleteTarget {
-                                name: name.clone(),
-                                kind: arx::vfs::EntryKind::Directory,
-                                path: name.clone(),
-                            }
-                        } else {
-                            let key = if prefix.is_empty() {
-                                name.clone()
-                            } else {
-                                format!("{prefix}/{name}")
-                            };
-                            arx::vfs::RemoteDeleteTarget {
-                                name: name.clone(),
-                                kind: arx::vfs::EntryKind::File,
-                                path: key,
-                            }
-                        }
-                    })
-                    .collect();
-                state.pending_delete = Some(arx::vfs::RemoteDeletePlan {
-                    location: state.active_pane().location.clone(),
-                    targets,
-                    created_at: std::time::Instant::now(),
-                });
-                state.message =
-                    Some("Press Enter to confirm permanent deletion, Escape to cancel".into());
+            // S3: freeze plan for confirmation (no mutation yet). Keys come from
+            // the listed identities, never from display names.
+            if state.active_pane().location.provider_id() == arx::vfs::ProviderId::S3 {
+                let selected: Vec<String> = state
+                    .selection_names(state.active, &state.active_pane().location)
+                    .map(|names| names.iter().cloned().collect())
+                    .unwrap_or_default();
+                match super::transfers::s3_rows(&selected, focused_listed, active_listed)
+                    .and_then(|rows| rows.into_iter().map(s3_delete_target).collect())
+                {
+                    Ok(targets) => {
+                        state.pending_delete = Some(arx::vfs::RemoteDeletePlan {
+                            location: state.active_pane().location.clone(),
+                            targets,
+                            created_at: std::time::Instant::now(),
+                        });
+                        state.message = Some(
+                            "Press Enter to confirm permanent deletion, Escape to cancel".into(),
+                        );
+                    }
+                    Err(error) => state.message = Some(error),
+                }
                 return true;
             }
 
@@ -363,142 +428,16 @@ pub(super) fn handle_action(
                 let mut cancelled = false;
 
                 // ── Preflight: revalidate all frozen targets ──────────────
-                let (provider, parent_path) = match registry.provider_for_location(&location) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = jobs.publish_event(
-                            &tx,
-                            arx::jobs::JobEvent::Failed {
-                                id: job.id.clone(),
-                                error: format!("Cannot access location: {e}"),
-                                result: None,
-                            },
-                        );
-                        return;
-                    }
-                };
-
-                let fresh_listing = match provider.list_async(&parent_path).await {
-                    Ok(entries) => entries,
-                    Err(e) => {
-                        let _ = jobs.publish_event(
-                            &tx,
-                            arx::jobs::JobEvent::Failed {
-                                id: job.id.clone(),
-                                error: format!("Cannot re-list directory: {e}"),
-                                result: None,
-                            },
-                        );
-                        return;
-                    }
-                };
-
-                for target in &targets {
-                    match fresh_listing.iter().find(|e| e.name == target.name) {
-                        None => {
-                            let _ = jobs.publish_event(
+                if let Err(error) = check_delete_targets(&registry, &location, &targets).await {
+                    let _ = jobs.publish_event(
                         &tx,
                         arx::jobs::JobEvent::Failed {
                             id: job.id.clone(),
-                            error: format!(
-                                "Remote contents changed: '{}' no longer exists. Review selection.",
-                                target.name
-                            ),
+                            error,
                             result: None,
                         },
                     );
-                            return;
-                        }
-                        Some(entry) if entry.kind != target.kind => {
-                            let _ = jobs.publish_event(
-                        &tx,
-                        arx::jobs::JobEvent::Failed {
-                            id: job.id.clone(),
-                            error: format!(
-                                "Remote contents changed: '{}' type changed. Review selection.",
-                                target.name
-                            ),
-                            result: None,
-                        },
-                    );
-                            return;
-                        }
-                        Some(entry) if entry.kind == arx::vfs::EntryKind::Directory => {
-                            // S3: a "directory" is a prefix. Deletion is only safe
-                            // when it is an empty marker (exactly one zero-byte
-                            // object equal to the prefix). Anything else fails
-                            // closed — no recursive prefix deletion.
-                            if let arx::vfs::Location::S3 { .. } = &location {
-                                match registry
-                                    .prove_empty_s3_prefix_at(&location, &target.path)
-                                    .await
-                                {
-                                    Ok(true) => {} // empty marker — allowed
-                                    Ok(false) => {
-                                        let _ = jobs.publish_event(
-                                    &tx,
-                                    arx::jobs::JobEvent::Failed {
-                                        id: job.id.clone(),
-                                        error: format!(
-                                            "S3 prefix '{}' is not an empty marker. Recursive prefix delete is not supported. Nothing was deleted.",
-                                            target.name
-                                        ),
-                                        result: None,
-                                    },
-                                );
-                                        return;
-                                    }
-                                    Err(e) => {
-                                        let _ = jobs.publish_event(
-                                    &tx,
-                                    arx::jobs::JobEvent::Failed {
-                                        id: job.id.clone(),
-                                        error: format!(
-                                            "Cannot verify S3 prefix '{}' is empty: {}. Nothing was deleted.",
-                                            target.name, e
-                                        ),
-                                        result: None,
-                                    },
-                                );
-                                        return;
-                                    }
-                                }
-                            } else {
-                                match provider.list_async(&target.path).await {
-                                    Ok(children) if !children.is_empty() => {
-                                        let _ = jobs.publish_event(
-                                &tx,
-                                arx::jobs::JobEvent::Failed {
-                                    id: job.id.clone(),
-                                    error: format!(
-                                        "Recursive remote delete is not supported: '{}' is not empty",
-                                        target.name
-                                    ),
-                                    result: None,
-                                },
-                            );
-                                        return;
-                                    }
-                                    Ok(_) => {} // empty directory — allowed
-                                    Err(e) => {
-                                        let _ = jobs.publish_event(
-                                &tx,
-                                arx::jobs::JobEvent::Failed {
-                                    id: job.id.clone(),
-                                    error: format!(
-                                        "Cannot verify that remote directory '{}' is empty: {}. Nothing was deleted.",
-                                        target.name, e
-                                    ),
-                                    result: None,
-                                },
-                            );
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    return;
                 }
                 // ── All targets validated — proceed with deletion ────────
 
@@ -794,4 +733,48 @@ pub(super) fn render_confirmation(frame: &mut Frame, area: Rect, state: &AppStat
         )
         .alignment(ratatui::layout::Alignment::Left);
     frame.render_widget(p, popup);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arx::vfs::s3::{S3BucketRef, S3ObjectRef, S3PrefixRef};
+
+    #[test]
+    fn s3_delete_uses_the_listed_key() {
+        let (target, bucket) = (String::from("t"), String::from("b"));
+        let row = |kind, identity| ListedEntry {
+            entry: Entry {
+                name: "same".into(),
+                kind,
+                size: Some(0),
+                modified_unix_ms: None,
+            },
+            identity,
+        };
+        let path = |row: &ListedEntry| s3_delete_target(row).map(|target| target.path);
+        let object = row(
+            EntryKind::File,
+            EntryIdentity::S3Object(S3ObjectRef {
+                target: target.clone(),
+                bucket: bucket.clone(),
+                key: "p/same".into(),
+            }),
+        );
+        let folder = row(
+            EntryKind::Directory,
+            EntryIdentity::S3Prefix(S3PrefixRef {
+                target: target.clone(),
+                bucket: bucket.clone(),
+                prefix: "p/same/".into(),
+            }),
+        );
+        let whole = row(
+            EntryKind::Directory,
+            EntryIdentity::S3Bucket(S3BucketRef { target, bucket }),
+        );
+        assert_eq!(path(&object).unwrap(), "p/same");
+        assert_eq!(path(&folder).unwrap(), "p/same/");
+        assert!(path(&whole).is_err());
+    }
 }
