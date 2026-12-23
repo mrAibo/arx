@@ -11,12 +11,22 @@ use arx::transfer::executor::{TransferExecutionError, execute_transfer};
 use arx::transfer::{S3TransferSpec, TransferIntent, TransferMethod, TransferPlan};
 use arx::transfer_queue::PauseGate;
 use arx::vfs::s3::{S3ObjectRef, S3PrefixRef};
-use arx::vfs::{Location, ProviderRegistry};
+use arx::vfs::{EntryKind, Location, ProviderRegistry, RemoteDeleteTarget};
 
 async fn run(
     registry: &ProviderRegistry,
     local: &Path,
     spec: S3TransferSpec,
+    cancel_at: Option<u64>,
+) -> (Result<usize, TransferExecutionError>, Vec<u64>) {
+    transfer(registry, local, spec, TransferIntent::Copy, cancel_at).await
+}
+
+async fn transfer(
+    registry: &ProviderRegistry,
+    local: &Path,
+    spec: S3TransferSpec,
+    intent: TransferIntent,
     cancel_at: Option<u64>,
 ) -> (Result<usize, TransferExecutionError>, Vec<u64>) {
     let (here, there) = (
@@ -31,7 +41,7 @@ async fn run(
     let plan = TransferPlan {
         source,
         destination,
-        intent: TransferIntent::Copy,
+        intent,
         method: TransferMethod::S3,
         archive_spec: None,
         s3_spec: Some(spec),
@@ -145,4 +155,113 @@ async fn folder_round_trip_refusal_and_cleanup() {
         assert!(result.is_err());
         assert!(!dir.path().join("evil").exists());
     }
+}
+
+#[tokio::test]
+async fn moves_remove_the_source_and_delete_takes_every_page() {
+    let Some(registry) = s3_acceptance::maybe_skip_minio() else {
+        return;
+    };
+    let base = format!("move-{}/", s3_acceptance::run_id());
+    let root = s3_acceptance::bucket_root("minio", "arxtest");
+    let prefix = |name: &str| S3PrefixRef {
+        target: "minio".into(),
+        bucket: "arxtest".into(),
+        prefix: format!("{base}{name}"),
+    };
+    let object = |name: &str| S3ObjectRef {
+        target: "minio".into(),
+        bucket: "arxtest".into(),
+        key: format!("{base}{name}"),
+    };
+    let list = async |name: &str| {
+        let target = RemoteDeleteTarget {
+            name: name.into(),
+            kind: EntryKind::Directory,
+            path: format!("{base}{name}"),
+        };
+        registry.list_s3_folders_at(&root, &[target]).await.unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mv = async |spec| {
+        transfer(&registry, dir.path(), spec, TransferIntent::Move, None)
+            .await
+            .0
+    };
+
+    let local = dir.path().join("src");
+    fs::create_dir_all(local.join("sub/empty")).unwrap();
+    for n in 0..3 {
+        fs::write(local.join(format!("sub/{n}")), "x").unwrap();
+    }
+    fs::write(dir.path().join("one"), "one").unwrap();
+    let up = S3TransferSpec::UploadTree {
+        local_source: local.clone(),
+        destination: prefix("tree/"),
+    };
+    assert_eq!(mv(up).await.unwrap(), 3);
+    assert!(!local.exists());
+    assert_eq!(list("tree/").await.len(), 4);
+
+    // `one` must not take `one-more` with it.
+    for name in ["one", "one-more"] {
+        let source = dir.path().join(name);
+        fs::write(&source, name).unwrap();
+        let up = S3TransferSpec::UploadOne {
+            local_source: source.clone(),
+            destination: object(name),
+        };
+        mv(up).await.unwrap();
+        assert!(!source.exists());
+    }
+    let down = S3TransferSpec::DownloadOne {
+        source: object("one"),
+        local_destination: dir.path().join("one"),
+    };
+    mv(down).await.unwrap();
+    assert_eq!(fs::read(dir.path().join("one")).unwrap(), b"one");
+    let left: Vec<_> = list("one").await.into_iter().map(|o| o.key).collect();
+    assert_eq!(left, [format!("{base}one-more")]);
+
+    // A refused move keeps the source.
+    fs::create_dir(dir.path().join("taken")).unwrap();
+    let down = |to: &str| S3TransferSpec::DownloadTree {
+        source: prefix("tree/"),
+        local_destination: dir.path().join(to),
+    };
+    assert!(mv(down("taken")).await.is_err());
+    assert_eq!(list("tree/").await.len(), 4);
+
+    mv(down("back")).await.unwrap();
+    assert!(list("tree/").await.is_empty());
+    assert!(dir.path().join("back/sub/empty").is_dir());
+    assert_eq!(
+        fs::read_dir(dir.path().join("back/sub")).unwrap().count(),
+        4
+    );
+
+    // More than one page of keys, and more than one delete request.
+    let page = Location::S3 {
+        target: "minio".into(),
+        bucket: Some("arxtest".into()),
+        prefix: base.trim_end_matches('/').into(),
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..1001 {
+        let (registry, page) = (registry.clone(), page.clone());
+        tasks.spawn(async move {
+            registry
+                .create_s3_prefix_marker_at(&page, &format!("m{n}"))
+                .await
+        });
+    }
+    while let Some(created) = tasks.join_next().await {
+        created.unwrap().unwrap();
+    }
+    let keys: Vec<_> = list("").await.into_iter().map(|o| o.key).collect();
+    assert_eq!(keys.len(), 1002);
+    for batch in keys.chunks(1000) {
+        assert_eq!(registry.delete_s3_keys_at(&root, batch).await.unwrap(), 0);
+    }
+    assert!(list("").await.is_empty());
 }

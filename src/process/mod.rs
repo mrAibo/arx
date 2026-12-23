@@ -172,6 +172,13 @@ impl ProcessService {
                 result: QuickActionService::execute(request, cancellation).await,
             },
 
+            Effect::ListS3DeleteTargets { location, targets } => EffectEvent::S3DeleteTargets {
+                result: registry
+                    .list_s3_folders_at(&location, &targets)
+                    .await
+                    .map_err(|error| error.to_string()),
+            },
+
             Effect::PreviewLocation { location, listed } => {
                 let name = &listed.entry.name;
                 let label = format!("remote preview: {name}");

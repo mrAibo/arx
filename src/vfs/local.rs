@@ -390,6 +390,9 @@ impl VfsProvider for LocalProvider {
     async fn mkdir(&self, path: &str) -> std::io::Result<()> {
         tokio::fs::create_dir(path).await
     }
+    async fn remove_dir(&self, path: &str) -> std::io::Result<()> {
+        tokio::fs::remove_dir(path).await
+    }
     fn copy_files(&self, src: &str, dst: &str, names: &[String]) -> std::io::Result<usize> {
         LocalFs::copy_files(std::path::Path::new(src), std::path::Path::new(dst), names)
     }

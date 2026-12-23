@@ -396,7 +396,8 @@ fn transfer_worker_uses_same_cancel_token_owned_by_job_manager() {
     .concat();
     // Copy/Move delegate to the single TransferQueueRuntime (which owns the
     // JobManager + cancel token); no second manager and no direct job push.
-    assert!(tui.contains("sync.transfers.enqueue(plan, names)"));
+    let compact: String = tui.split_whitespace().collect();
+    assert!(compact.contains("sync.transfers.enqueue(plan,names)"));
     assert!(tui.contains("job_manager.cancel(&id)"));
     assert!(!tui.contains("state.jobs.push("));
 }

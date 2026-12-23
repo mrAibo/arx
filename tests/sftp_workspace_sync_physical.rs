@@ -11,6 +11,9 @@ use arx::remote::{Host, validate_ssh_alias};
 use arx::services::{
     WorkspaceScanOptions, WorkspaceSyncController, WorkspaceSyncLaunchError, scan_workspace,
 };
+use arx::transfer::executor::execute_transfer;
+use arx::transfer::{TransferIntent, TransferMethod, TransferPlan};
+use arx::transfer_queue::PauseGate;
 use arx::vfs::sftp::SftpProvider;
 use arx::vfs::{Location, ProviderRegistry, capabilities};
 use arx::workspace_sync::{ConflictPolicy, SyncMode, SyncPolicy, WorkspaceDiff, WorkspaceSyncPlan};
@@ -644,6 +647,60 @@ async fn case_stale_preview_fails_closed(fixture: &Fixture) -> Result<(), AnyErr
     Ok(())
 }
 
+/// F6 between Local and SFTP: the source goes only after a complete copy, and
+/// an existing destination stops the move before it starts.
+async fn case_move_both_ways(fixture: &Fixture) -> Result<(), AnyError> {
+    let registry = registry(fixture);
+    let host = &fixture.host_a;
+    let remote = fixture.root_a.join("move");
+    reset_root(host, &remote)?;
+    let dir = tempfile::tempdir()?;
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("sub/empty"))?;
+    std::fs::write(tree.join("sub/a b"), "moved")?;
+    let here = Location::Local(dir.path().to_path_buf());
+    let there = sftp(host, &remote);
+    let run = async |source: &Location, destination: &Location| {
+        let plan = TransferPlan {
+            source: source.clone(),
+            destination: destination.clone(),
+            intent: TransferIntent::Move,
+            method: TransferMethod::Rsync,
+            archive_spec: None,
+            s3_spec: None,
+            webdav_spec: None,
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let names = ["tree".to_string()];
+        execute_transfer(
+            &plan,
+            &names,
+            &registry,
+            cancel,
+            PauseGate::disabled(),
+            |_| {},
+        )
+        .await
+    };
+
+    run(&here, &there).await?;
+    assert!(!tree.exists());
+    let file = remote.join("tree/sub/a b");
+    let file = file.to_string_lossy();
+    assert_eq!(ssh_read(host, &file)?, b"moved");
+
+    std::fs::create_dir(&tree)?;
+    assert!(run(&there, &here).await.is_err());
+    assert!(ssh_exists(host, &file)?);
+    std::fs::remove_dir(&tree)?;
+
+    run(&there, &here).await?;
+    assert_eq!(std::fs::read(tree.join("sub/a b"))?, b"moved");
+    assert!(tree.join("sub/empty").is_dir());
+    assert!(!ssh_exists(host, &remote.join("tree").to_string_lossy())?);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires disposable two-endpoint OpenSSH fixture from setup_sftp_sync_acceptance.sh"]
 async fn physical_sftp_workspace_sync_matrix() -> Result<(), AnyError> {
@@ -656,6 +713,7 @@ async fn physical_sftp_workspace_sync_matrix() -> Result<(), AnyError> {
     case_same_host_copy(&fixture).await?;
     case_cancellation_during_stream(&fixture).await?;
     case_stale_preview_fails_closed(&fixture).await?;
+    case_move_both_ways(&fixture).await?;
 
     Ok(())
 }

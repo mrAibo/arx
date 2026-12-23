@@ -5,7 +5,10 @@
 use std::path::PathBuf;
 
 use crate::services::{QuickActionFailure, QuickActionOutcome, QuickActionRequest};
-use crate::vfs::{ListedEntry, Location, RemoteEditProgressFn, RemoteEditSession};
+use crate::vfs::s3::S3ObjectInfo;
+use crate::vfs::{
+    ListedEntry, Location, RemoteDeleteTarget, RemoteEditProgressFn, RemoteEditSession,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -54,6 +57,11 @@ pub enum Effect {
     PreviewLocation {
         location: Location,
         listed: ListedEntry,
+    },
+    /// Count what an S3 folder delete would remove, before asking the user.
+    ListS3DeleteTargets {
+        location: Location,
+        targets: Vec<RemoteDeleteTarget>,
     },
     QuickAction {
         request: QuickActionRequest,
@@ -210,6 +218,9 @@ pub enum EffectEvent {
     },
     GitStatus {
         suffix: String,
+    },
+    S3DeleteTargets {
+        result: Result<Vec<S3ObjectInfo>, String>,
     },
     InfrastructureLines {
         lines: Vec<String>,

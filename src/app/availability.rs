@@ -358,18 +358,14 @@ pub(crate) fn default_action_availability(id: ActionId, ctx: &ActionContext) -> 
                 ActionAvailability::Disabled {
                     reason: "Select a file or directory to move".into(),
                 }
-            } else if ctx.active_provider == ProviderId::Local
-                && ctx.passive_provider == ProviderId::Local
-            {
-                // TransferPlanner currently supports Move only for Local→Local.
-                // Cross-backend Move is blocked until transactional copy→verify→delete exists.
+            } else if matches!(
+                (ctx.active_provider, ctx.passive_provider),
+                (
+                    ProviderId::Local,
+                    ProviderId::Local | ProviderId::Sftp | ProviderId::S3
+                ) | (ProviderId::Sftp | ProviderId::S3, ProviderId::Local)
+            ) {
                 ActionAvailability::Available
-            } else if ctx.active_provider == ProviderId::Local
-                || ctx.passive_provider == ProviderId::Local
-            {
-                ActionAvailability::Disabled {
-                    reason: "Cross-backend move is not supported safely yet".into(),
-                }
             } else {
                 ActionAvailability::Disabled {
                     reason: "Move is not supported between these providers".into(),
@@ -827,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn move_only_available_local_to_local() {
+    fn move_needs_a_local_side() {
         let mut ctx = context(ProviderId::Local, LOCAL_CAPABILITIES);
         ctx.focused_kind = Some(EntryKind::File);
 
@@ -837,20 +833,19 @@ mod tests {
             ActionAvailability::Available
         );
 
-        // Local → SFTP — blocked
-        ctx.passive_provider = ProviderId::Sftp;
-        let availability = action_availability(ActionId::Move, &ctx);
-        assert!(matches!(availability, ActionAvailability::Disabled { .. }));
-        assert!(availability.reason().unwrap().contains("Cross-backend"));
+        for (active, passive) in [
+            (ProviderId::Local, ProviderId::Sftp),
+            (ProviderId::Local, ProviderId::S3),
+            (ProviderId::S3, ProviderId::Local),
+            (ProviderId::Sftp, ProviderId::Local),
+        ] {
+            (ctx.active_provider, ctx.passive_provider) = (active, passive);
+            let availability = action_availability(ActionId::Move, &ctx);
+            assert_eq!(availability, ActionAvailability::Available);
+        }
 
-        // SFTP → Local — blocked
         ctx.active_provider = ProviderId::Sftp;
-        ctx.passive_provider = ProviderId::Local;
         ctx.active_capabilities = SFTP_CAPABILITIES;
-        assert!(matches!(
-            action_availability(ActionId::Move, &ctx),
-            ActionAvailability::Disabled { .. }
-        ));
 
         // SFTP → SFTP — blocked
         ctx.passive_provider = ProviderId::Sftp;
@@ -1181,28 +1176,6 @@ mod tests {
         ctx.focused_kind = Some(EntryKind::File);
         assert!(matches!(
             action_availability(ActionId::Copy, &ctx),
-            ActionAvailability::Disabled { .. }
-        ));
-    }
-
-    #[test]
-    fn move_s3_local_disabled() {
-        let ctx = s3_list_context();
-        // active = S3, passive = Local
-        assert!(matches!(
-            action_availability(ActionId::Move, &ctx),
-            ActionAvailability::Disabled { .. }
-        ));
-    }
-
-    #[test]
-    fn move_local_s3_disabled() {
-        let mut ctx = s3_list_context();
-        ctx.active_provider = ProviderId::Local;
-        ctx.passive_provider = ProviderId::S3;
-        ctx.active_capabilities = LOCAL_CAPABILITIES;
-        assert!(matches!(
-            action_availability(ActionId::Move, &ctx),
             ActionAvailability::Disabled { .. }
         ));
     }

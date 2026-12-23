@@ -127,6 +127,28 @@ pub(super) fn apply_effect_event(state: &mut AppState, lane: EffectLane, event: 
             state.message = Some(title);
         }
         EffectEvent::GitStatus { suffix } => state.git_status = suffix,
+        EffectEvent::S3DeleteTargets { result } => {
+            // Still the question that asked for the count: a closed one is gone
+            // and a newer one has its own effect id.
+            if let Some(plan) = state
+                .pending_delete
+                .as_mut()
+                .filter(|plan| plan.folder_objects.is_none())
+            {
+                match result {
+                    Ok(objects) => {
+                        plan.folder_objects = Some(objects);
+                        state.message = Some(
+                            "Press Enter to confirm permanent deletion, Escape to cancel".into(),
+                        );
+                    }
+                    Err(error) => {
+                        state.pending_delete = None;
+                        state.message = Some(format!("Cannot list the S3 folder: {error}"));
+                    }
+                }
+            }
+        }
         EffectEvent::InfrastructureLines { lines } => {
             state.infrastructure_lines = if lines.is_empty() {
                 vec!["No SSH hosts discovered".into()]

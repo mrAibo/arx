@@ -11,6 +11,7 @@ use crate::remote::openssh_sftp::{connect_failure, drain_stderr};
 use crate::vfs::{Location, ProviderRegistry, local::LocalFs, webdav::WebDavProvider};
 
 use super::archive_extract;
+use super::move_source::{MoveSource, remove_emptied_folders};
 use super::s3_download;
 use super::s3_tree;
 use super::s3_upload;
@@ -400,7 +401,9 @@ pub async fn execute_transfer(
         TransferMethod::Native => {
             execute_native(plan, names, cancel, pause, &mut on_progress).await
         }
-        TransferMethod::Rsync => execute_rsync(plan, names, cancel, &mut on_progress).await,
+        TransferMethod::Rsync => {
+            execute_rsync(plan, names, registry, cancel, &mut on_progress).await
+        }
         TransferMethod::Sftp => {
             // Fail closed until the SFTP implementation exposes the actual
             // transfer/commit phase on every failure. `Copy` is not enough to
@@ -462,6 +465,12 @@ pub async fn execute_transfer(
                     method: TransferMethod::S3,
                     reason: e.to_string(),
                 })?;
+            let source = if plan.intent == TransferIntent::Move {
+                Some(MoveSource::record(&provider, spec, &cancel).await?)
+            } else {
+                None
+            };
+            let stop = cancel.clone();
             // ponytail: spec is the sole identity authority; names unused for S3
             let mut files = 1;
             match spec {
@@ -520,6 +529,9 @@ pub async fn execute_transfer(
                     )
                     .await?;
                 }
+            }
+            if let Some(source) = source {
+                source.delete(&provider, &stop).await?;
             }
             Ok(TransferOutcome {
                 completed: files,
@@ -808,16 +820,10 @@ async fn execute_native(
 async fn execute_rsync(
     plan: &TransferPlan,
     names: &[String],
+    registry: &ProviderRegistry,
     cancel: Arc<AtomicBool>,
     on_progress: &mut impl FnMut(TypedTransferProgress),
 ) -> Result<TransferOutcome, TransferExecutionError> {
-    if plan.intent == TransferIntent::Move {
-        return Err(TransferExecutionError::InvalidPlan {
-            method: TransferMethod::Rsync,
-            reason: "rsync move requires a separately verified source-cleanup phase".into(),
-        });
-    }
-
     if matches!(
         (&plan.source, &plan.destination),
         (Location::Sftp { .. }, Location::Sftp { .. })
@@ -832,13 +838,15 @@ async fn execute_rsync(
     // shortcut: names go on the command line; use --files-from if selections
     // ever outgrow the OS argument limit (rsync then fails to start).
     ensure_not_cancelled(&cancel, 0)?;
-    run_rsync(
-        &build_rsync_args(plan, names)?,
-        remote_alias(plan),
-        &cancel,
-        on_progress,
-    )
-    .await?;
+    let args = build_rsync_args(plan, names)?;
+    let moving = plan.intent == TransferIntent::Move;
+    if moving {
+        refuse_existing(plan, names, registry).await?;
+    }
+    run_rsync(&args, remote_alias(plan), &cancel, on_progress).await?;
+    if moving {
+        remove_moved(plan, names, registry, args, &cancel).await?;
+    }
 
     let total = if plan.intent == TransferIntent::Synchronize {
         1
@@ -849,6 +857,54 @@ async fn execute_rsync(
         completed: total,
         total,
     })
+}
+
+/// A move never replaces anything, unlike a copy, which keeps a backup.
+async fn refuse_existing(
+    plan: &TransferPlan,
+    names: &[String],
+    registry: &ProviderRegistry,
+) -> Result<(), TransferExecutionError> {
+    let (provider, path) = registry.provider_for_location(&plan.destination)?;
+    let existing = provider.list_async(&path).await?;
+    match existing.iter().find(|entry| names.contains(&entry.name)) {
+        Some(entry) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists at the destination", entry.name),
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// Second rsync run: compare every file by checksum and delete the originals
+/// that match. A file that changed since the first run is copied again first.
+async fn remove_moved(
+    plan: &TransferPlan,
+    names: &[String],
+    registry: &ProviderRegistry,
+    mut args: Vec<OsString>,
+    cancel: &AtomicBool,
+) -> Result<(), TransferExecutionError> {
+    args.insert(0, "--checksum".into());
+    args.insert(0, "--remove-source-files".into());
+    match run_rsync(&args, remote_alias(plan), cancel, &mut |_| {}).await {
+        Ok(()) => {}
+        Err(TransferExecutionError::Cancelled { .. }) => {
+            return Err(io::Error::other(
+                "copied; cancelled while removing the originals, some may remain",
+            )
+            .into());
+        }
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "copied, but not every original was removed: {error}"
+            ))
+            .into());
+        }
+    }
+    let (provider, path) = registry.provider_for_location(&plan.source)?;
+    remove_emptied_folders(provider.as_ref(), &path, names).await
 }
 
 fn remote_alias(plan: &TransferPlan) -> Option<&str> {
@@ -1425,33 +1481,6 @@ mod tests {
             source: sftp("a", "/src"),
             destination: sftp("b", "/dst"),
             intent: TransferIntent::Copy,
-            method: TransferMethod::Rsync,
-            archive_spec: None,
-            s3_spec: None,
-            webdav_spec: None,
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        assert!(matches!(
-            execute_transfer(
-                &plan,
-                &["x".into()],
-                &ProviderRegistry::new(),
-                cancel,
-                crate::transfer_queue::PauseGate::disabled(),
-                |_| {}
-            )
-            .await,
-            Err(TransferExecutionError::InvalidPlan { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn rsync_move_requires_separate_cleanup_phase() {
-        let plan = TransferPlan {
-            source: local(PathBuf::from("/src")),
-            destination: sftp("prod", "/dst"),
-            intent: TransferIntent::Move,
             method: TransferMethod::Rsync,
             archive_spec: None,
             s3_spec: None,

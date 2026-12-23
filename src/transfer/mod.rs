@@ -5,6 +5,7 @@ pub mod probe;
 #[allow(dead_code)]
 pub mod sftp_copy;
 // ponytail: S3 cores land in S3-34/37; seam only until then
+pub(crate) mod move_source;
 pub mod s3_download;
 pub mod s3_multipart;
 pub(crate) mod s3_tree;
@@ -363,10 +364,9 @@ impl TransferPlanner {
             return match request.intent {
                 TransferIntent::Copy if request.executors.rsync => Ok(TransferMethod::Rsync),
                 TransferIntent::Copy if request.executors.sftp => Ok(TransferMethod::Sftp),
-                // Cross-backend move must become copy -> verify -> delete-source.
-                // Until that transaction exists, refusing the plan is safer than
-                // silently degrading Move into Copy.
-                TransferIntent::Move => Err(Self::unsupported(request)),
+                // Copy, verify by checksum, delete the source. Only rsync has the
+                // verify step, so there is no SFTP fallback and never a plain copy.
+                TransferIntent::Move if request.executors.rsync => Ok(TransferMethod::Rsync),
                 TransferIntent::Synchronize if request.executors.rsync => Ok(TransferMethod::Rsync),
                 _ => Err(Self::unsupported(request)),
             };
@@ -397,11 +397,10 @@ impl TransferPlanner {
         )
     }
 
-    /// Local<->S3 `Copy` is the only S3 shape the planner supports. `Move`
-    /// needs a copy/verify/delete transaction and `Synchronize` needs
-    /// destructive-diff support; neither exists for S3.
+    /// Local<->S3 `Copy` and `Move` are the S3 shapes the planner supports.
+    /// `Synchronize` needs destructive-diff support, which S3 does not have.
     fn is_s3_pair(request: &TransferRequest) -> bool {
-        request.intent == TransferIntent::Copy
+        request.intent != TransferIntent::Synchronize
             && matches!(
                 (request.source_provider, request.destination_provider),
                 (ProviderId::Local, ProviderId::S3) | (ProviderId::S3, ProviderId::Local)
@@ -805,8 +804,8 @@ mod tests {
     }
 
     #[test]
-    fn remote_move_is_rejected_until_transactional_cleanup_exists() {
-        let request = TransferRequest {
+    fn remote_move_needs_rsync() {
+        let mut request = TransferRequest {
             source: local("/src"),
             destination: sftp("prod", "/dst"),
             source_provider: ProviderId::Local,
@@ -827,14 +826,12 @@ mod tests {
             webdav_spec: None,
         };
 
-        assert!(matches!(
-            TransferPlanner::plan(request),
-            Err(TransferPlanError::Unsupported {
-                source: ProviderId::Local,
-                destination: ProviderId::Sftp,
-                intent: TransferIntent::Move
-            })
-        ));
+        assert_eq!(
+            TransferPlanner::plan(request.clone()).unwrap().method,
+            TransferMethod::Rsync
+        );
+        request.executors.rsync = false;
+        assert!(TransferPlanner::plan(request).is_err());
     }
 
     #[test]
@@ -1248,27 +1245,17 @@ mod tests {
     }
 
     #[test]
-    fn s3_move_and_synchronize_are_unsupported() {
-        assert_unsupported(
-            s3_request(
-                ProviderId::Local,
-                ProviderId::S3,
-                TransferIntent::Move,
-                true,
-                Some(upload_spec()),
-            ),
-            "local->s3 move",
-        );
-        assert_unsupported(
-            s3_request(
-                ProviderId::S3,
-                ProviderId::Local,
-                TransferIntent::Move,
-                true,
-                Some(download_spec()),
-            ),
-            "s3->local move",
-        );
+    fn s3_moves_and_never_synchronizes() {
+        for (source, destination, spec) in [
+            (ProviderId::Local, ProviderId::S3, upload_spec()),
+            (ProviderId::S3, ProviderId::Local, download_spec()),
+        ] {
+            let request = s3_request(source, destination, TransferIntent::Move, true, Some(spec));
+            assert_eq!(
+                TransferPlanner::plan(request).unwrap().method,
+                TransferMethod::S3
+            );
+        }
         assert_unsupported(
             s3_request(
                 ProviderId::Local,

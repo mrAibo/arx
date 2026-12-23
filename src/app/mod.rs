@@ -1159,6 +1159,7 @@ mod tests {
                     kind: crate::vfs::EntryKind::File,
                     path: "/tmp/test.txt".into(),
                 }],
+                folder_objects: Some(Vec::new()),
                 created_at: std::time::Instant::now(),
             }),
             ..AppState::default()
@@ -1180,6 +1181,7 @@ mod tests {
                 kind: crate::vfs::EntryKind::File,
                 path: "/srv/data.txt".into(),
             }],
+            folder_objects: Some(Vec::new()),
             created_at: std::time::Instant::now(),
         };
         let state = AppState {

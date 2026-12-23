@@ -1162,6 +1162,58 @@ impl ProviderRegistry {
         self.delete_s3_object_exact(&object).await
     }
 
+    /// Every object inside the S3 folders among `targets`.
+    // shortcut: 100 000 objects in one delete; use a bucket lifecycle rule for more.
+    pub async fn list_s3_folders_at(
+        &self,
+        location: &Location,
+        targets: &[RemoteDeleteTarget],
+    ) -> std::io::Result<Vec<s3::S3ObjectInfo>> {
+        const LIMIT: usize = 100_000;
+        let (provider, bucket) = self.s3_bucket_at(location)?;
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut objects = Vec::new();
+        for folder in targets.iter().filter(|t| t.kind == EntryKind::Directory) {
+            let prefix = s3::S3PrefixRef {
+                target: provider.target.id.clone(),
+                bucket: bucket.clone(),
+                prefix: folder.path.clone(),
+            };
+            let room = LIMIT + 1 - objects.len();
+            objects.extend(provider.list_keys(&prefix, room, &never).await?);
+            if objects.len() > LIMIT {
+                return Err(std::io::Error::other(format!(
+                    "more than {LIMIT} objects; ARX does not delete that many at once"
+                )));
+            }
+        }
+        Ok(objects)
+    }
+
+    /// Delete one batch of exact keys; returns how many S3 refused.
+    pub async fn delete_s3_keys_at(
+        &self,
+        location: &Location,
+        keys: &[String],
+    ) -> std::io::Result<usize> {
+        let (provider, bucket) = self.s3_bucket_at(location)?;
+        provider.delete_keys(&bucket, keys).await
+    }
+
+    fn s3_bucket_at(&self, location: &Location) -> std::io::Result<(Arc<s3::S3Provider>, String)> {
+        match location {
+            Location::S3 {
+                target,
+                bucket: Some(bucket),
+                ..
+            } => Ok((self.resolve_s3_provider_typed(target)?, bucket.clone())),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "an open S3 bucket is required",
+            )),
+        }
+    }
+
     /// S3-native empty-prefix-marker proof seam (S3-58P / S3-55 Phase 8).
     ///
     /// Returns `Ok(true)` ONLY when `prefix` names an empty marker (exactly one
@@ -1774,10 +1826,13 @@ pub struct ProviderListingPage {
 pub struct RemoteDeletePlan {
     pub location: Location,
     pub targets: Vec<RemoteDeleteTarget>,
+    /// Everything inside the S3 folders among `targets`, as shown to the user.
+    /// `None` until it is counted; nothing can be confirmed before that.
+    pub folder_objects: Option<Vec<s3::S3ObjectInfo>>,
     pub created_at: std::time::Instant,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteDeleteTarget {
     pub name: String,
     pub kind: EntryKind,
@@ -2369,6 +2424,7 @@ mod tests {
                 kind,
                 path: format!("/srv/{target}"),
             }],
+            folder_objects: Some(Vec::new()),
             created_at: std::time::Instant::now(),
         }
     }
@@ -2416,6 +2472,7 @@ mod tests {
                     path: "/srv/c.txt".into(),
                 },
             ],
+            folder_objects: Some(Vec::new()),
             created_at: std::time::Instant::now(),
         };
         assert_eq!(plan.targets.len(), 3);
@@ -2430,6 +2487,7 @@ mod tests {
         let plan = RemoteDeletePlan {
             location: loc.clone(),
             targets: vec![],
+            folder_objects: Some(Vec::new()),
             created_at: std::time::Instant::now(),
         };
         assert_eq!(plan.location, loc);

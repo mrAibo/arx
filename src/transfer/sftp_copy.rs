@@ -811,7 +811,7 @@ fn validate_name(name: &str) -> Result<(), TransferExecutionError> {
     Ok(())
 }
 
-fn remote_join(dir: &str, name: &str) -> String {
+pub(crate) fn remote_join(dir: &str, name: &str) -> String {
     if dir == "/" {
         format!("/{name}")
     } else {

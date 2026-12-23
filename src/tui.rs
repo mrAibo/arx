@@ -1718,6 +1718,7 @@ async fn dispatch_ui_action(
         active_listed,
         sync,
         pane_loader,
+        effect_dispatcher,
     ) {
         return Ok(());
     }

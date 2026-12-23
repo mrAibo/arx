@@ -481,6 +481,32 @@ async fn direct_selection_works_on_every_provider() {
     }
 }
 
+#[tokio::test]
+async fn s3_folder_delete_cannot_be_confirmed_before_it_is_counted() {
+    let mut ui = Ui::new(&["left/a"]).await;
+    ui.state.pending_delete = Some(arx::vfs::RemoteDeletePlan {
+        location: Location::S3 {
+            target: "acc".into(),
+            bucket: Some("bucket".into()),
+            prefix: String::new(),
+        },
+        targets: vec![arx::vfs::RemoteDeleteTarget {
+            name: "dir".into(),
+            kind: EntryKind::Directory,
+            path: "dir/".into(),
+        }],
+        folder_objects: None,
+        created_at: std::time::Instant::now(),
+    });
+    ui.key(KeyCode::Enter).await;
+    assert_eq!(ui.message(), "Still counting; nothing was deleted yet");
+    assert!(ui.state.pending_delete.is_some());
+    assert!(ui.runtime.job_manager.snapshot().is_empty());
+
+    ui.key(KeyCode::Esc).await;
+    assert!(ui.state.pending_delete.is_none());
+}
+
 // ---- mouse and overlays ---------------------------------------------------
 
 #[tokio::test]

@@ -12,7 +12,7 @@ use crate::transfer_queue::{
 };
 use crate::transfer_retry::retry_backoff;
 use crate::vfs::local::LocalFs;
-use crate::vfs::s3::{S3ObjectRef, S3PrefixRef, S3Provider};
+use crate::vfs::s3::{S3ObjectInfo, S3ObjectRef, S3PrefixRef, S3Provider};
 use crate::vfs::validate_child_name;
 use std::collections::BTreeSet;
 use std::io;
@@ -73,9 +73,9 @@ struct DownloadTree {
 
 /// S3 keys are free text. Anything that is not a plain relative path, or that
 /// needs one name to be both a file and a folder, fails before a byte is read.
-fn plan_download(prefix: &str, keys: &[(String, u64)]) -> io::Result<DownloadTree> {
+fn plan_download(prefix: &str, objects: &[S3ObjectInfo]) -> io::Result<DownloadTree> {
     let mut tree = DownloadTree::default();
-    for (key, size) in keys {
+    for S3ObjectInfo { key, size, .. } in objects {
         let bad = || invalid(format!("S3 object {key:?} cannot be a local file"));
         let relative = key.strip_prefix(prefix).ok_or_else(bad)?;
         // A zero-byte key ending in `/` only marks a folder.
@@ -377,7 +377,14 @@ mod tests {
     use super::*;
 
     fn plan(keys: &[(&str, u64)]) -> io::Result<DownloadTree> {
-        let keys: Vec<_> = keys.iter().map(|(k, s)| (k.to_string(), *s)).collect();
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(key, size)| S3ObjectInfo {
+                key: key.to_string(),
+                size: *size,
+                etag: None,
+            })
+            .collect();
         plan_download("p/dir/", &keys)
     }
 

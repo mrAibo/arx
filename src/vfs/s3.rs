@@ -311,14 +311,14 @@ impl S3Provider {
         Ok(())
     }
 
-    /// Every key and size below `folder`, stopping after `limit` keys or when
+    /// Every object below `folder`, stopping after `limit` keys or when
     /// `cancel` is set (the caller checks it).
     pub(crate) async fn list_keys(
         &self,
         folder: &S3PrefixRef,
         limit: usize,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> io::Result<Vec<(String, u64)>> {
+    ) -> io::Result<Vec<S3ObjectInfo>> {
         let client = self.client().await?;
         let mut keys = Vec::new();
         let mut token: Option<String> = None;
@@ -336,7 +336,11 @@ impl S3Provider {
                 let (Some(key), Some(size)) = (object.key(), object.size()) else {
                     return Err(io::Error::other("S3 listed an object without key or size"));
                 };
-                keys.push((key.to_string(), size.max(0) as u64));
+                keys.push(S3ObjectInfo {
+                    key: key.to_string(),
+                    size: size.max(0) as u64,
+                    etag: object.e_tag().map(str::to_string),
+                });
             }
             let next = next_list_objects_v2_continuation(
                 token.as_deref(),
@@ -349,6 +353,42 @@ impl S3Provider {
             }
         }
         Ok(keys)
+    }
+
+    /// The most keys one DeleteObjects request accepts.
+    pub const DELETE_BATCH: usize = 1000;
+
+    /// Delete up to `DELETE_BATCH` exact keys; returns how many S3 refused.
+    pub(crate) async fn delete_keys(&self, bucket: &str, keys: &[String]) -> io::Result<usize> {
+        if self.target.bucket.as_deref().is_some_and(|b| b != bucket) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "S3 bucket escape rejected",
+            ));
+        }
+        let objects = keys
+            .iter()
+            .map(|key| {
+                aws_sdk_s3::types::ObjectIdentifier::builder()
+                    .key(key)
+                    .build()
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
+        let batch = aws_sdk_s3::types::Delete::builder()
+            .set_objects(Some(objects))
+            .quiet(true)
+            .build()
+            .map_err(io::Error::other)?;
+        let client = self.client().await?;
+        let response = client
+            .delete_objects()
+            .bucket(bucket)
+            .delete(batch)
+            .send()
+            .await
+            .map_err(|_| io::Error::other("S3 DeleteObjects request failed"))?;
+        Ok(response.errors().len())
     }
 
     /// Bounded empty prefix-marker proof (S3-58P).
@@ -610,6 +650,14 @@ impl std::fmt::Debug for S3Provider {
 /// byte-for-byte. No normalization, trimming, canonicalization, or `//`/`.`/trailing
 /// slash rewriting happens here.
 // ponytail: identity boundary only — no AWS client, no listing yet
+/// One listed object; equal values mean the same unchanged content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3ObjectInfo {
+    pub key: String,
+    pub size: u64,
+    pub etag: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct S3BucketRef {
     pub target: String,
