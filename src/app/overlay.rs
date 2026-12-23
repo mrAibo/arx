@@ -99,6 +99,7 @@ impl AppState {
             OverlayKind::Hosts => {
                 self.show_hosts = true;
                 self.host_cursor = 0;
+                self.reload_ssh_hosts();
             }
             OverlayKind::Jobs => {
                 self.show_jobs = true;
@@ -130,10 +131,7 @@ impl AppState {
             OverlayKind::SshHosts => {
                 self.show_ssh_hosts = true;
                 self.ssh_host_cursor = 0;
-                // Reload managed hosts on open
-                self.ssh_hosts = crate::remote::ssh_config_manager::list_managed_hosts()
-                    .into_values()
-                    .collect();
+                self.reload_ssh_hosts();
                 self.ssh_host_status = None;
             }
             // SyncPreview uses `active_overlay()` as an exclusive semantic

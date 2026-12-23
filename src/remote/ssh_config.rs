@@ -127,13 +127,18 @@ fn parse_config_file(path: &Path, seen: &mut BTreeSet<PathBuf>) -> DiscoveryResu
                 flush_entry(&mut hosts, &current_aliases, &current_entry);
                 current_aliases = value
                     .split_whitespace()
-                    .filter(|a| !a.contains('*') && !a.contains('?'))
-                    .map(|a| a.to_lowercase())
+                    .filter(|a| !a.contains(['*', '?', '!']))
+                    .map(str::to_string)
                     .collect();
                 current_entry = SshHostEntry {
                     managed,
                     ..Default::default()
                 };
+            }
+            // Conditional settings belong to no single alias.
+            "match" => {
+                flush_entry(&mut hosts, &current_aliases, &current_entry);
+                current_aliases.clear();
             }
             "hostname" => current_entry.hostname = Some(value),
             "user" => current_entry.user = Some(value),
@@ -158,7 +163,7 @@ fn parse_config_file(path: &Path, seen: &mut BTreeSet<PathBuf>) -> DiscoveryResu
                     for inc_path in paths {
                         let included = parse_config_file(&inc_path, seen)?;
                         for (a, e) in included {
-                            hosts.entry(a).or_insert(e);
+                            merge_entry(&mut hosts, &a, &e);
                         }
                     }
                 }
@@ -368,7 +373,7 @@ fn resolve_components(
 
 /// `*` (any run) / `?` (exactly one char) matcher, anchored at both ends.
 /// Operates on `&str` via char vectors so UTF-8 is handled correctly.
-pub(crate) fn wildcard_match(text: &str, pattern: &str) -> bool {
+pub fn wildcard_match(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
     wildcard_match_chars(&t, &p)
@@ -381,7 +386,7 @@ pub(crate) fn wildcard_match(text: &str, pattern: &str) -> bool {
 /// - a leading `.` in `text` is only matched by an explicit `.` (no implicit
 ///   `*`/`.` matching), per POSIX pathname glob.
 ///
-/// Implemented as a single recursive matcher over the whole component, so a
+/// Implemented as a single matcher over the whole component, so a
 /// bracket `[ab]` consumes one filename char (not its 4 pattern chars) and `*`
 /// consumes a variable run — mixing `*` with brackets works correctly.
 fn wildcard_match_chars(text: &[char], pattern: &[char]) -> bool {
@@ -390,54 +395,49 @@ fn wildcard_match_chars(text: &[char], pattern: &[char]) -> bool {
     if text.first() == Some(&'.') && pattern.first() != Some(&'.') {
         return false;
     }
-    glob_match(text, 0, pattern, 0)
+    glob_match(text, pattern)
 }
 
-/// Recursive glob matcher: does `pattern[pi..]` match a suffix of `text[ti..]`?
-fn glob_match(text: &[char], ti: usize, pattern: &[char], pi: usize) -> bool {
-    let mut si = pi;
-    let mut ti = ti;
-    while si < pattern.len() {
-        let pc = pattern[si];
-        if pc == '*' {
-            // Try every run length for this '*', then match the rest.
-            let mut rest = ti;
-            loop {
-                if glob_match(text, rest, pattern, si + 1) {
-                    return true;
-                }
-                if rest >= text.len() {
-                    break;
-                }
-                rest += 1;
-            }
-            return false;
-        } else if pc == '?' {
-            if ti >= text.len() {
-                return false;
-            }
+/// Anchored glob matcher. Only the last `*` is ever retried, so a pattern with
+/// many stars stays fast.
+fn glob_match(text: &[char], pattern: &[char]) -> bool {
+    let (mut ti, mut pi) = (0, 0);
+    let mut last_star = None;
+    loop {
+        if pattern.get(pi) == Some(&'*') {
+            last_star = Some((ti, pi));
+            pi += 1;
+        } else if ti == text.len() && pi == pattern.len() {
+            return true;
+        } else if let Some(width) = text
+            .get(ti)
+            .and_then(|c| match_one(*c, pattern.get(pi..).unwrap_or_default()))
+        {
             ti += 1;
-            si += 1;
-            continue;
-        } else if pc == '[' {
-            let end = match pattern[si..].iter().position(|c| *c == ']') {
-                Some(e) => si + e,
-                None => return false,
-            };
-            let body = &pattern[si + 1..end];
-            if ti >= text.len() || !match_bracket(text[ti], body) {
-                return false;
-            }
-            ti += 1;
-            si = end + 1;
-            continue;
-        } else if ti >= text.len() || text[ti] != pc {
+            pi += width;
+        } else if let Some((start, star)) = last_star
+            && start < text.len()
+        {
+            // Let the star take one more character.
+            last_star = Some((start + 1, star));
+            ti = start + 1;
+            pi = star + 1;
+        } else {
             return false;
         }
-        ti += 1;
-        si += 1;
     }
-    ti == text.len()
+}
+
+/// Match one character against the first pattern item; returns the item's width.
+fn match_one(c: char, pattern: &[char]) -> Option<usize> {
+    match pattern.first()? {
+        '?' => Some(1),
+        '[' => {
+            let end = pattern.iter().position(|c| *c == ']')?;
+            match_bracket(c, &pattern[1..end]).then_some(end + 1)
+        }
+        literal => (*literal == c).then_some(1),
+    }
 }
 
 /// Does `c` match the bracket body `pat` (WITHOUT the outer brackets)? Supports a
@@ -520,10 +520,9 @@ pub fn resolve_alias(alias: &str) -> (String, u16, String, Option<PathBuf>, Opti
         return effective;
     }
     let config = parse_ssh_config().unwrap_or_default();
-    let alias_lower = alias.to_lowercase();
     let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
 
-    if let Some(entry) = config.get(&alias_lower) {
+    if let Some(entry) = config.get(alias) {
         (
             entry.hostname.clone().unwrap_or_else(|| alias.to_string()),
             entry.port.unwrap_or(22),
@@ -541,10 +540,70 @@ fn flush_entry(
     aliases: &[String],
     entry: &SshHostEntry,
 ) {
-    if aliases.is_empty() || entry.hostname.is_none() {
-        return;
-    }
     for alias in aliases {
-        hosts.entry(alias.clone()).or_insert_with(|| entry.clone());
+        merge_entry(hosts, alias, entry);
+    }
+}
+
+/// OpenSSH rule: for every setting, the first value found wins. A block without
+/// HostName is still a host; ssh then connects to the alias itself.
+fn merge_entry(hosts: &mut BTreeMap<String, SshHostEntry>, alias: &str, entry: &SshHostEntry) {
+    let Some(known) = hosts.get_mut(alias) else {
+        hosts.insert(alias.to_string(), entry.clone());
+        return;
+    };
+    fn fill<T: Clone>(known: &mut Option<T>, new: &Option<T>) {
+        if known.is_none() {
+            known.clone_from(new);
+        }
+    }
+    fill(&mut known.hostname, &entry.hostname);
+    fill(&mut known.user, &entry.user);
+    fill(&mut known.port, &entry.port);
+    fill(&mut known.identity_file, &entry.identity_file);
+    fill(&mut known.proxy_jump, &entry.proxy_jump);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_keep_case_and_first_value_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(
+            &path,
+            "Host Prod\n  User first\nHost Prod other\n  User second\n  HostName 10.0.0.1\n\
+             Host bare\nMatch user x\n  HostName wrong\nHost * !no\n  Port 1\n",
+        )
+        .unwrap();
+        let hosts = parse_config_file(&path, &mut BTreeSet::new()).unwrap();
+        assert_eq!(hosts.keys().collect::<Vec<_>>(), ["Prod", "bare", "other"]);
+        assert_eq!(hosts["Prod"].user.as_deref(), Some("first"));
+        assert_eq!(hosts["Prod"].hostname.as_deref(), Some("10.0.0.1"));
+        assert_eq!(hosts["bare"].hostname, None);
+    }
+
+    #[test]
+    fn wildcard_match_handles_stars_brackets_and_dotfiles() {
+        for (text, pattern, expected) in [
+            ("a.txt", "*.txt", true),
+            ("a.txt.bak", "*.txt", false),
+            ("aab", "*ab", true),
+            ("b1.log", "[ab]?.*", true),
+            ("c1.log", "[ab]?.*", false),
+            ("", "*", true),
+            ("", "?", false),
+            (".hidden", "*", false),
+            (".hidden", ".*", true),
+        ] {
+            assert_eq!(wildcard_match(text, pattern), expected, "{text} {pattern}");
+        }
+        // Exponential with naive backtracking.
+        assert!(!wildcard_match(
+            &"a".repeat(255),
+            &"*a".repeat(40).replace("*a*a", "*a*b")
+        ));
     }
 }

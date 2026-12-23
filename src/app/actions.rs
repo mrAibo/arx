@@ -1,4 +1,4 @@
-use super::{AppState, Pane};
+use super::AppState;
 
 /// Stable identifiers for user-visible application actions.
 ///
@@ -19,7 +19,7 @@ pub enum ActionId {
     DecreaseSplitRatio,
     IncreaseSplitRatio,
     ToggleSelect,
-    ToggleEmbeddedTerminal,
+    OpenShell,
     ViewFile,
     EditFile,
     Copy,
@@ -81,7 +81,7 @@ pub enum Action {
     DecreaseSplitRatio,
     IncreaseSplitRatio,
     ToggleSelect,
-    ToggleEmbeddedTerminal,
+    OpenShell,
     ViewFile,
     EditFile,
     Copy,
@@ -140,7 +140,7 @@ impl Action {
             Self::DecreaseSplitRatio => ActionId::DecreaseSplitRatio,
             Self::IncreaseSplitRatio => ActionId::IncreaseSplitRatio,
             Self::ToggleSelect => ActionId::ToggleSelect,
-            Self::ToggleEmbeddedTerminal => ActionId::ToggleEmbeddedTerminal,
+            Self::OpenShell => ActionId::OpenShell,
             Self::ViewFile => ActionId::ViewFile,
             Self::EditFile => ActionId::EditFile,
             Self::Copy => ActionId::Copy,
@@ -354,7 +354,6 @@ fn location_with_parent_prefix(
 /// this immediately while the existing booleans are removed incrementally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputContext {
-    Terminal,
     CommandCenter,
     TextInput,
     Viewer,
@@ -372,12 +371,10 @@ pub enum InputContext {
 
 impl AppState {
     pub fn input_context(&self) -> InputContext {
-        if self.pending_delete.is_some() {
+        if self.pending_delete.is_some() || self.pending_webdav_delete.is_some() {
             return InputContext::DeleteConfirmation;
         }
-        if self.show_terminal && self.active == Pane::Right {
-            InputContext::Terminal
-        } else if matches!(
+        if matches!(
             self.active_overlay(),
             Some(super::OverlayKind::CommandCenter)
         ) {
@@ -417,6 +414,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Pane;
     use crate::vfs::{
         Entry, EntryIdentity, EntryKind, ListedEntry, Location,
         s3::{S3BucketRef, S3ObjectRef, S3PrefixRef},
@@ -497,17 +495,6 @@ mod tests {
             ..AppState::default()
         };
         assert_eq!(state.input_context(), InputContext::CommandCenter);
-    }
-
-    #[test]
-    fn terminal_owns_input_on_the_right_pane() {
-        let state = AppState {
-            show_terminal: true,
-            active: Pane::Right,
-            show_command_center: true,
-            ..AppState::default()
-        };
-        assert_eq!(state.input_context(), InputContext::Terminal);
     }
 
     #[test]

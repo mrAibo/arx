@@ -11,6 +11,8 @@ use crate::vfs::{ListedEntry, Location, RemoteEditProgressFn, RemoteEditSession}
 pub enum Effect {
     RunShellCapture {
         command: String,
+        /// Directory to run in; `None` keeps the ARX launch directory.
+        cwd: Option<PathBuf>,
     },
     SpawnShell {
         command: String,
@@ -25,6 +27,17 @@ pub enum Effect {
     ListScreenSessions,
     DirectoryChildrenSizes {
         path: PathBuf,
+    },
+    /// Total size and free space of a directory.
+    DirectorySummary {
+        path: PathBuf,
+    },
+    FileHash {
+        path: PathBuf,
+        size_label: String,
+    },
+    GitStatus {
+        location: Location,
     },
     UnifiedDiff {
         left: PathBuf,
@@ -194,6 +207,9 @@ pub enum EffectEvent {
     ViewerLines {
         title: String,
         lines: Vec<String>,
+    },
+    GitStatus {
+        suffix: String,
     },
     InfrastructureLines {
         lines: Vec<String>,

@@ -22,8 +22,9 @@ impl DesktopService {
             .map(|_| ())
     }
 
-    pub async fn run_interactive_shell(program: &str) -> std::io::Result<()> {
-        ProcessService::status(program, &[], None).await.map(|_| ())
+    /// `cwd` is where the shell starts; `None` is ARX's own directory.
+    pub async fn run_interactive_shell(program: &str, cwd: Option<&Path>) -> std::io::Result<()> {
+        ProcessService::status(program, &[], cwd).await.map(|_| ())
     }
 
     pub async fn notify(title: &str, body: &str) {
@@ -169,6 +170,24 @@ fn editor_argv(editor: &str, path: &Path) -> std::io::Result<(String, Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shell_starts_in_the_requested_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        std::fs::write(&shell, "#!/bin/sh\npwd -P > here\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        DesktopService::run_interactive_shell(shell.to_str().unwrap(), Some(&work))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work.join("here")).unwrap().trim(),
+            work.canonicalize().unwrap().to_str().unwrap()
+        );
+    }
 
     #[test]
     fn editor_resolution_is_config_then_visual_then_editor_without_fallback() {

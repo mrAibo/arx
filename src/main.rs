@@ -15,6 +15,10 @@ struct Cli {
     /// Print the effective keymap (managed contexts) and exit
     #[arg(long)]
     print_keymap: bool,
+
+    /// Open the panes saved with Ctrl+S
+    #[arg(long)]
+    restore: bool,
 }
 
 /// Build the ONE effective keymap: library defaults + user overrides, then the
@@ -83,6 +87,9 @@ async fn main() {
         },
         None => arx::config::load(),
     };
+    for warning in &config.warnings {
+        eprintln!("arx: {warning}");
+    }
 
     let keymap = match build_effective_keymap(&config) {
         Ok(keymap) => keymap,
@@ -103,10 +110,22 @@ async fn main() {
         return;
     }
 
+    let workspace = if cli.restore {
+        match workspace::load_workspace() {
+            Ok(workspace) => Some(workspace),
+            Err(error) => {
+                eprintln!("arx: cannot restore the workspace: {error}; save one with Ctrl+S");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
+
     // X11 forwarding is session-owned. If the SSH client/server established
     // forwarding, DISPLAY is already present and is inherited unchanged by ARX and
     // child processes. If it is absent, ARX must not invent a display endpoint.
-    if let Err(error) = tui::run(config, keymap).await {
+    if let Err(error) = tui::run(config, keymap, workspace).await {
         eprintln!("arx: TUI error: {error}");
         std::process::exit(1);
     }

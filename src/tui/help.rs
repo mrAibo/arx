@@ -124,7 +124,7 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
             "Core Workflow",
             Style::default().fg(Color::Cyan),
         )),
-        Line::from("  Tab           Switch pane (left ↔ right)"),
+        Line::from("  Tab           Next pane (split view first)"),
         Line::from(format!(
             "  {}Hosts / SFTP (connect remote)",
             k(ActionId::OpenHosts)
@@ -154,6 +154,7 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled("Navigation", Style::default().fg(Color::Cyan))),
         Line::from("  j / ↓ / k / ↑      Move cursor"),
+        Line::from("  PgUp/PgDn/Home/End Page up / down, first, last"),
         Line::from("  Enter              Enter directory / content diff"),
         Line::from("  Backspace          Parent directory"),
         Line::from("  Ctrl+G             Go to path"),
@@ -194,6 +195,7 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled("Tabs", Style::default().fg(Color::Cyan))),
         Line::from("  Ctrl+T         New tab"),
+        Line::from("  Ctrl+S         Save both panes (reopen: arx --restore)"),
         Line::from("  Ctrl+W         Close tab"),
         Line::from("  Ctrl+←/→       Previous / next tab"),
         Line::from("  Alt+1 … 9      Switch to tab N"),
@@ -204,8 +206,8 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         )),
         Line::from(format!("  {}Toggle selection", k(ActionId::ToggleSelect))),
         Line::from("  *              Invert selection"),
-        Line::from("  +              Select by glob pattern"),
-        Line::from("  /              Quick filter by name"),
+        Line::from("  +              Select by pattern (*.txt)"),
+        Line::from("  /              Quick filter by name or pattern"),
         Line::from("  Ctrl+H         Toggle hidden (dot) files"),
         Line::from("  Alt+T          Toggle panel mode (Full/Brief)"),
         Line::from(""),
@@ -248,7 +250,7 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         Line::from("  F2             User menu (arx.menu)"),
         Line::from(format!("  {}Bookmarks", k(ActionId::OpenBookmarks))),
         Line::from(format!("  {}Background jobs", k(ActionId::OpenJobs))),
-        Line::from("  Ctrl+O         Shell (drop to subshell)"),
+        Line::from("  Ctrl+O         Shell here (exit returns to ARX)"),
         Line::from("  :              Command line"),
         Line::from(""),
         Line::from(Span::styled("Other", Style::default().fg(Color::Cyan))),
@@ -449,7 +451,8 @@ mod tests {
 
     fn help_text_for(keymap: &arx::input::Keymap) -> String {
         use ratatui::{Terminal, backend::TestBackend};
-        let backend = TestBackend::new(120, 80);
+        // Tall enough for the whole help, which otherwise scrolls.
+        let backend = TestBackend::new(120, 200);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut state = AppState::default();
         terminal

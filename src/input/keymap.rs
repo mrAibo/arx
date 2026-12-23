@@ -57,7 +57,12 @@ impl KeyStroke {
 
 impl From<KeyEvent> for KeyStroke {
     fn from(value: KeyEvent) -> Self {
-        Self::new(value.code, value.modifiers)
+        // Terminals send one byte for Ctrl+\ and Ctrl+4; crossterm names it Ctrl+4.
+        let code = match value.code {
+            KeyCode::Char('4') if value.modifiers == KeyModifiers::CONTROL => KeyCode::Char('\\'),
+            code => code,
+        };
+        Self::new(code, value.modifiers)
     }
 }
 
@@ -218,12 +223,8 @@ impl Default for Keymap {
                 ],
                 Action::IncreaseSplitRatio,
             ),
-            // Ctrl+X T: embedded terminal (safe across emulators, unlike Ctrl+Shift+T)
-            KeyBinding::new(
-                Browser,
-                vec![ctrl('x'), plain('t')],
-                Action::ToggleEmbeddedTerminal,
-            ),
+            // Ctrl+X T: shell (safe across emulators, unlike Ctrl+Shift+T)
+            KeyBinding::new(Browser, vec![ctrl('x'), plain('t')], Action::OpenShell),
             KeyBinding::new(Browser, vec![ctrl('b')], Action::OpenBookmarks),
             KeyBinding::new(Browser, vec![ctrl('j')], Action::OpenJobs),
             KeyBinding::new(
@@ -681,7 +682,7 @@ fn is_bindable(context: ConfigContext, id: ActionId) -> bool {
                 | CloseSplitPane
                 | DecreaseSplitRatio
                 | IncreaseSplitRatio
-                | ToggleEmbeddedTerminal
+                | OpenShell
                 | OpenBookmarks
                 | OpenJobs
                 | OpenHosts
@@ -949,6 +950,15 @@ mod tests {
         assert_eq!(
             router.resolve_stroke(InputContext::Browser, plain(' ')),
             KeyResolution::Action(Action::ToggleSelect)
+        );
+    }
+
+    #[test]
+    fn ctrl_backslash_works_as_the_terminal_reports_it() {
+        let event = KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL);
+        assert_eq!(
+            KeyRouter::default().resolve(InputContext::Browser, event),
+            KeyResolution::Action(Action::ToggleSplitPane)
         );
     }
 

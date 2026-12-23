@@ -76,7 +76,7 @@ fn ssh_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/root/.ssh"))
 }
 
-/// True when the ARX-managed include is already installed in `config`.
+/// True when the ARX-managed include is already in effect in `config`.
 /// Recognizes tilde, absolute, relative-to-~/.ssh, and glob forms as equivalent,
 /// so ARX never appends a second Include for an already-included managed file.
 pub fn is_arx_include_installed() -> bool {
@@ -92,18 +92,23 @@ pub fn is_arx_include_installed() -> bool {
     let target = crate::remote::ssh_config::canonical_managed_path();
     let target_display = target.display().to_string();
     let target_rel = "~/.ssh/arx_hosts.conf"; // ponytail: preferred readable form
-    content.lines().any(|l| {
-        let t = l.trim_start();
+    for line in content.lines() {
         // Support both `Include x y` and `Include=x y`.
-        let (kw, val) = crate::remote::ssh_config::parse_directive(t);
-        if kw.to_lowercase() != "include" {
-            return false;
+        let (kw, val) = crate::remote::ssh_config::parse_directive(line.trim_start());
+        match kw.to_lowercase().as_str() {
+            "include" => {}
+            // Below a Host/Match line, ssh applies the Include only to that block.
+            "host" | "match" => return false,
+            _ => continue,
         }
-        val.split_whitespace().any(|tok| {
+        if val.split_whitespace().any(|tok| {
             let expanded = expand_include_token(tok, &dir);
             expanded == target_display || tok == target_rel
-        })
-    })
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Expand one Include token: ~, absolute, or relative-to-~/.ssh base.
@@ -168,17 +173,17 @@ pub fn ensure_arx_include() -> std::io::Result<()> {
         }
     }
 
-    let mut content = if cfg.exists() {
-        let mut c = std::fs::read_to_string(&cfg)?;
-        if !c.ends_with('\n') {
-            c.push('\n');
-        }
-        c
-    } else {
-        // ARX creates the user config with 0600 when it did not exist.
-        String::new()
-    };
-    content.push_str(&format!("Include {}\n", include_value_str));
+    // At the top, because after a Host block the line would belong to that block.
+    // Earlier versions appended it, so drop that exact line.
+    let include_line = format!("Include {include_value_str}");
+    let mut content = format!("{include_line}\n");
+    if cfg.exists() {
+        content.extend(
+            std::fs::read_to_string(&cfg)?
+                .split_inclusive('\n')
+                .filter(|line| line.trim_end() != include_line),
+        );
+    }
     atomic_write(&cfg, content.as_bytes())?;
     #[cfg(unix)]
     {
@@ -288,6 +293,7 @@ pub fn update_managed_host(original_alias: &str, updated: &ManagedHost) -> Resul
         // Atomic rename: drop old, insert new in the same map write.
         hosts.remove(original_alias);
     }
+    ensure_arx_include().map_err(|e| format!("failed to install include: {e}"))?;
     hosts.insert(updated.alias.clone(), updated.clone());
     write_managed(&hosts)
 }
@@ -554,6 +560,8 @@ pub fn test_connection(alias: &str) -> TestConnectionResult {
             alias,
             "true",
         ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
     {
@@ -626,6 +634,9 @@ pub fn generate_ed25519_key(name: &str) -> io::Result<PathBuf> {
             "-C",
             &format!("arx-{name}"),
         ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map_err(|e| io::Error::other(format!("ssh-keygen: {e}")))?;
     if !status.success() {

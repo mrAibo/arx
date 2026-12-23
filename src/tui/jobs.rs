@@ -34,7 +34,11 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
                 } else {
                     String::new()
                 };
-                ListItem::new(Line::from(format!("{prefix}{j} {bar}")))
+                let mut lines = vec![Line::from(format!("{prefix}{j} {bar}"))];
+                if let Some(error) = &j.error {
+                    lines.push(Line::from(format!("    {error}")));
+                }
+                ListItem::new(lines)
             })
             .collect()
     };

@@ -21,6 +21,8 @@ use super::mutation::{
 /// the multi-root slice. Execution identity is always taken from `sources`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebDavRecursiveDeletePlan {
+    /// The directory the plan was made in, whatever the panes show later.
+    pub location: Location,
     pub source: WebDavCollectionRef,
     pub presentation_name: String,
     pub sources: Vec<WebDavCollectionRef>,
@@ -102,6 +104,7 @@ pub fn prepare_webdav_recursive_delete_batch(
     let presentation_name = presentation_names[0].clone();
 
     Ok(WebDavRecursiveDeletePlan {
+        location: location.clone(),
         source,
         presentation_name,
         sources,

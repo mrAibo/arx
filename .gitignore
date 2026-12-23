@@ -1,6 +1,5 @@
 /target
-/bin/*
-!/bin/arx
+/bin/
 *.log
 .env
 .idea/

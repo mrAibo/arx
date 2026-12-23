@@ -84,7 +84,7 @@ pub fn contextual_hints_with_file_context(
 /// Row A — Commander core actions: always listed. The displayed physical keys
 /// come from the effective Keymap (#214); rows dim when unavailable.
 /// Row B — Discovery: Ctrl+P Commands, Ctrl+D Compare, Ctrl+X P Sync,
-///         Ctrl+X T Terminal, F1 Help, F10 Quit.
+///         Ctrl+X T Shell, F1 Help, F10 Quit.
 pub fn command_bar_rows(
     state: &AppState,
     keymap: &Keymap,
@@ -106,7 +106,7 @@ pub fn command_bar_rows(
         ActionId::OpenCommandCenter,
         ActionId::ToggleWorkspaceComparison,
         ActionId::PreviewWorkspaceSync,
-        ActionId::ToggleEmbeddedTerminal,
+        ActionId::OpenShell,
         ActionId::OpenHelp,
         ActionId::Quit,
     ];
@@ -145,7 +145,7 @@ fn candidate_actions(state: &AppState) -> Vec<(ActionId, HintPriority)> {
                 Primary,
             ),
             (OpenCommandCenter, Secondary),
-            (ToggleEmbeddedTerminal, Discovery),
+            (OpenShell, Discovery),
             (OpenHosts, Discovery),
             (OpenSshHosts, Discovery),
             (OpenJobs, Discovery),

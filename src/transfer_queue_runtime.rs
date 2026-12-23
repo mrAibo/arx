@@ -113,7 +113,13 @@ impl TransferQueueRuntime {
             if self.closed.load(Ordering::Acquire) {
                 return Err(QueueError::Closed);
             }
-            let description = format!("Transfer {} → {}", plan.source, plan.destination);
+            let description = match (&plan.s3_spec, names.as_slice()) {
+                // Files of one S3 copy are separate jobs: tell them apart.
+                (Some(_), [name]) => {
+                    format!("Transfer {name}: {} → {}", plan.source, plan.destination)
+                }
+                _ => format!("Transfer {} → {}", plan.source, plan.destination),
+            };
             let job = self.manager.create_job(
                 "transfer",
                 JobKind::Transfer,
@@ -516,7 +522,12 @@ impl TransferQueueRuntime {
                     JobEvent::Failed {
                         id: job_id.to_string(),
                         error: format!(
-                            "transfer failed after {attempts_started} attempt(s): {error}"
+                            "transfer failed{}: {error}",
+                            if attempts_started > 1 {
+                                format!(" after {attempts_started} attempts")
+                            } else {
+                                String::new()
+                            }
                         ),
                         result: None,
                     },

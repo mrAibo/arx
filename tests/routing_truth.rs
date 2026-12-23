@@ -1,6 +1,5 @@
 use arx::app::{
-    Action, ActionCategory, ActionId, AppState, CommandTarget, OverlayKind, action_meta,
-    build_command_items,
+    Action, ActionCategory, ActionId, AppState, CommandTarget, action_meta, build_command_items,
 };
 use arx::input::Keymap;
 
@@ -56,70 +55,6 @@ fn keymap_has_no_routing_truth_panel_shortcuts() {
             "{action:?} must remain Command-Center-only"
         );
     }
-}
-
-#[test]
-fn legacy_action_routing_truth_is_reconciled() {
-    let browser_input = include_str!("../src/tui/browser_input.rs");
-    let dispatch = include_str!("../src/tui/input_dispatch.rs");
-    let overlays = include_str!("../src/tui/overlays.rs");
-
-    assert!(!dispatch.contains("// Ctrl+T: toggle Smart Tree"));
-    assert_eq!(
-        browser_input
-            .matches(
-                "KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => NewTab"
-            )
-            .count(),
-        1,
-        "Ctrl+T must have one physical owner"
-    );
-    assert!(dispatch.contains("browser_input::BrowserRoute::NewTab => {"));
-    assert!(dispatch.contains("state.active_pane_mut().new_tab();"));
-    assert!(dispatch.contains("state.message = Some(format!(\"Tab {tabs}/{tabs}\"));"));
-
-    let alt_t =
-        "KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::ALT) => TogglePanelMode";
-    assert!(
-        browser_input.contains(alt_t),
-        "Alt+T must have a classifier route"
-    );
-    assert!(dispatch.contains("browser_input::BrowserRoute::TogglePanelMode => {"));
-    assert!(!dispatch.contains("// Alt+T: toggle panel mode (Full ↔ Brief) KeyCode::"));
-
-    assert_eq!(
-        browser_input
-            .matches(
-                "KeyCode::Char('i') if key.modifiers.contains(KeyModifiers::CONTROL) => FileInfo"
-            )
-            .count(),
-        1,
-        "Ctrl+I must have one physical owner"
-    );
-    assert!(dispatch.contains("browser_input::BrowserRoute::FileInfo => {"));
-    assert!(dispatch.contains("FileInfoService::metadata_summary("));
-    assert!(!dispatch.contains("// Ctrl+I: toggle Infrastructure Center"));
-    assert!(!dispatch.contains("Effect::InfrastructureSnapshot"));
-
-    assert!(!overlays.contains("Ctrl+T toggle"));
-    assert!(!overlays.contains("Ctrl+I toggle"));
-    assert!(overlays.contains("ARX Smart Tree"));
-    assert!(overlays.contains("Infrastructure Center — Esc close"));
-}
-
-#[test]
-fn action_infrastructure_escape_closes_through_overlay_state() {
-    let browser_input = include_str!("../src/tui/browser_input.rs");
-    let dispatch = include_str!("../src/tui/input_dispatch.rs");
-    assert!(browser_input.contains("KeyCode::Esc if state.show_infra => CloseInfrastructure"));
-    assert!(dispatch.contains("browser_input::BrowserRoute::CloseInfrastructure => {"));
-    assert!(dispatch.contains("state.close_overlay(OverlayKind::Infrastructure);"));
-
-    let mut state = AppState::default();
-    state.open_overlay(OverlayKind::Infrastructure);
-    assert_eq!(state.active_overlay(), Some(OverlayKind::Infrastructure));
-    state.close_overlay(OverlayKind::Infrastructure);
-    assert_eq!(state.active_overlay(), None);
 }
 
 #[test]

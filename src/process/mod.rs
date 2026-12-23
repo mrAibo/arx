@@ -11,8 +11,8 @@ use tokio::process::Command;
 
 use crate::effects::{Effect, EffectEvent, ProgressSlot};
 use crate::services::{
-    DesktopService, DiffService, FileInfoService, InfrastructureService, PreviewService,
-    QuickActionService, TreeService, preview,
+    DesktopService, DiffService, FileInfoService, GitService, InfrastructureService,
+    PreviewService, QuickActionService, TreeService, preview,
 };
 use crate::vfs::{
     CancellationFlag, MAX_REMOTE_EDIT_BYTES, ProviderRegistry, RemoteEditSession, RemoteEditState,
@@ -159,6 +159,9 @@ impl ProcessService {
             | Effect::ListTmuxSessions
             | Effect::ListScreenSessions
             | Effect::DirectoryChildrenSizes { .. }
+            | Effect::DirectorySummary { .. }
+            | Effect::FileHash { .. }
+            | Effect::GitStatus { .. }
             | Effect::UnifiedDiff { .. }
             | Effect::InfrastructureSnapshot
             | Effect::TreeSnapshot { .. }
@@ -420,9 +423,14 @@ impl ProcessService {
 
     pub async fn execute(effect: Effect) -> EffectEvent {
         match effect {
-            Effect::RunShellCapture { command } => {
+            Effect::RunShellCapture { command, cwd } => {
                 let label = format!("shell: {command}");
-                match Command::new("sh").arg("-c").arg(&command).output().await {
+                let mut shell = Command::new("sh");
+                shell.arg("-c").arg(&command);
+                if let Some(cwd) = cwd {
+                    shell.current_dir(cwd);
+                }
+                match shell.output().await {
                     Ok(output) => EffectEvent::ShellCaptured {
                         command,
                         success: output.status.success(),
@@ -477,6 +485,17 @@ impl ProcessService {
                     lines,
                 }
             }
+            Effect::DirectorySummary { path } => EffectEvent::ViewerLines {
+                title: format!("Directory size: {}", path.display()),
+                lines: FileInfoService::directory_summary(&path).await,
+            },
+            Effect::FileHash { path, size_label } => EffectEvent::ViewerLines {
+                title: format!("SHA-256: {}", path.display()),
+                lines: FileInfoService::file_hash_summary(&path, &size_label).await,
+            },
+            Effect::GitStatus { location } => EffectEvent::GitStatus {
+                suffix: GitService::status_suffix(&location).await,
+            },
             Effect::UnifiedDiff { left, right } => {
                 match DiffService::unified(&left, &right).await {
                     Ok(lines) => EffectEvent::ViewerLines {
@@ -754,6 +773,21 @@ mod tests {
                 "server exited unexpectedly"
             ));
             assert!(!tmux_nonzero_means_no_sessions(""));
+        }
+
+        #[tokio::test]
+        async fn shell_capture_runs_in_the_requested_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let event = ProcessService::execute(Effect::RunShellCapture {
+                command: "touch made-here".into(),
+                cwd: Some(dir.path().to_path_buf()),
+            })
+            .await;
+            assert!(matches!(
+                event,
+                EffectEvent::ShellCaptured { success: true, .. }
+            ));
+            assert!(dir.path().join("made-here").exists());
         }
 
         #[tokio::test]

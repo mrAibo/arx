@@ -20,8 +20,8 @@ use arx::input::{ContextHint, KeyResolution, KeyRouter, command_bar_rows};
 #[cfg(test)]
 use arx::services::WorkspaceSyncController;
 use arx::services::{
-    DesktopService, FileInfoService, GitService, PaneListingContinuation, PaneLoadPurpose,
-    PaneLoader, SyncLaunchId, WorkspaceScanOptions, WorkspaceScanner,
+    DesktopService, FileInfoService, PaneListingContinuation, PaneLoadPurpose, PaneLoader,
+    SyncLaunchId, WorkspaceScanOptions, WorkspaceScanner,
 };
 #[cfg(test)]
 use arx::services::{PaneLoadResponse, PaneNextPageResponse, QuickActionOutcome};
@@ -62,7 +62,6 @@ pub use browser_input::validate_user_browser_bindings;
 mod command_bar;
 mod command_center;
 mod effect_responses;
-mod embedded_terminal;
 mod feature_registry;
 mod help;
 mod hosts;
@@ -70,6 +69,8 @@ mod hotlist;
 mod input_dispatch;
 mod job_responses;
 mod jobs;
+#[cfg(test)]
+mod key_tests;
 mod mouse;
 mod split_layout;
 use mouse::{ContextMenuState, ContextMenuTarget, MouseUiState};
@@ -95,12 +96,23 @@ use overlays::{
 };
 use runtime::{RuntimeEvent, SyncLaunchResponse, SyncUiRuntime, TuiRuntime};
 
-pub async fn run(config: arx::config::ArxConfig, keymap: arx::input::Keymap) -> io::Result<()> {
+pub async fn run(
+    config: arx::config::ArxConfig,
+    keymap: arx::input::Keymap,
+    workspace: Option<crate::workspace::Workspace>,
+) -> io::Result<()> {
     let mut terminal_session = TuiTerminalSession::enter()?;
     let stdout = io::stdout();
     let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout))?;
 
-    let result = event_loop(&mut terminal, &mut terminal_session, config, keymap).await;
+    let result = event_loop(
+        &mut terminal,
+        &mut terminal_session,
+        config,
+        keymap,
+        workspace,
+    )
+    .await;
     let restore_result = terminal_session.restore();
     match (result, restore_result) {
         (Err(error), _) => Err(error),
@@ -109,20 +121,29 @@ pub async fn run(config: arx::config::ArxConfig, keymap: arx::input::Keymap) -> 
     }
 }
 
+/// Without input or events the screen is still redrawn every 10 x 50 ms, for
+/// values that change silently: transfer rates, scan progress, SSH test results.
+const QUIET_REDRAW_TICKS: u32 = 10;
+
 #[allow(clippy::collapsible_if)]
 async fn event_loop(
     terminal: &mut DefaultTerminal,
     terminal_session: &mut TuiTerminalSession,
     config: arx::config::ArxConfig,
     keymap: arx::input::Keymap,
+    workspace: Option<crate::workspace::Workspace>,
 ) -> io::Result<()> {
     let editor = DesktopService::resolve_editor(config.ui.editor.as_deref());
     let mut state = AppState {
         show_hidden: config.ui.show_hidden,
-        hosts: arx::remote::hosts_config::load_hosts(),
         menu: AppState::load_menu(),
         ..AppState::default()
     };
+    state.message = config_warning(&config.warnings);
+    if let Some(workspace) = workspace {
+        workspace.apply(&mut state);
+    }
+    state.reload_ssh_hosts();
     let mut runtime = TuiRuntime::new(&mut state, &config);
     let mut mouse_ui = MouseUiState::default();
     let mut left_entries = Vec::new();
@@ -143,11 +164,19 @@ async fn event_loop(
         if state.should_quit {
             break;
         }
-        // Cache Git status by location instead of spawning two git processes
-        // from render() on every 50ms frame.
+        // Git may be slow in a large repository, so it runs in the background,
+        // once per location.
         let active_location = state.active_pane().location.clone();
         if state.git_status_location.as_ref() != Some(&active_location) {
-            state.git_status = GitService::status_suffix(&active_location).await;
+            state.git_status.clear();
+            let id = runtime.effect_dispatcher.dispatch(
+                EffectLane::GitStatus,
+                EffectScope::Location(active_location.clone()),
+                Effect::GitStatus {
+                    location: active_location.clone(),
+                },
+            );
+            state.register_effect(EffectLane::GitStatus, id);
             state.git_status_location = Some(active_location);
         }
         let left_visible = apply_filter_with_parent_and_continuation(
@@ -190,6 +219,9 @@ async fn event_loop(
         split_right_list.select(Some(state.right.split_cursor));
 
         let msg = state.message.clone();
+        if terminal_session.take_repaint() {
+            terminal.clear()?;
+        }
         terminal.draw(|frame| {
             render(
                 frame,
@@ -210,89 +242,32 @@ async fn event_loop(
                 &runtime.sync,
             )
         })?;
-        // Drain terminal output if active
-        if let Some(ref mut term) = state.term {
-            term.drain();
-        }
-
-        let runtime_event = if pending_input.is_empty() {
-            runtime.next_event().await
-        } else {
-            RuntimeEvent::Tick
+        // Mouse rows are screen-relative; remember how far each list scrolled.
+        state.left.list_offset = left_list.offset();
+        state.left.split_list_offset = split_left_list.offset();
+        state.right.list_offset = right_list.offset();
+        state.right.split_list_offset = split_right_list.offset();
+        // Building a frame walks the whole listing, so quiet ticks wait here.
+        let mut quiet_ticks = 0;
+        let runtime_event = loop {
+            let event = if pending_input.is_empty() {
+                runtime.next_event().await
+            } else {
+                RuntimeEvent::Tick
+            };
+            if !matches!(event, RuntimeEvent::Tick)
+                || !pending_input.is_empty()
+                || state.pending_editor
+                || event::poll(std::time::Duration::ZERO)?
+            {
+                break event;
+            }
+            quiet_ticks += 1;
+            if quiet_ticks == QUIET_REDRAW_TICKS {
+                break event;
+            }
         };
         let next_input = match runtime_event {
-            RuntimeEvent::WorkspaceScan(response) => {
-                workspace_responses::handle_workspace_scan_response(response, &mut state);
-                continue;
-            }
-            RuntimeEvent::PaneLoad(response) => {
-                pane_responses::apply_pane_load_response(
-                    response,
-                    &mut state,
-                    &mut left_entries,
-                    &mut right_entries,
-                );
-                continue;
-            }
-            RuntimeEvent::PaneNextPage(response) => {
-                pane_responses::apply_next_page_response(
-                    response,
-                    &mut state,
-                    &mut left_entries,
-                    &mut right_entries,
-                );
-                continue;
-            }
-            RuntimeEvent::Effect(response) => {
-                effect_responses::apply_received(
-                    &runtime.effect_dispatcher,
-                    response,
-                    &mut state,
-                    &runtime.pane_loader,
-                );
-
-                // Defer editor launch until after terminal input is polled,
-                // so queued Quit/navigation input is processed first.
-                if state.pending_remote_edit_session.is_some() {
-                    state.pending_editor = true;
-                }
-
-                continue;
-            }
-            RuntimeEvent::SyncLaunch(response) => {
-                workspace_responses::apply_sync_launch_response(
-                    response,
-                    &mut state,
-                    &runtime.sync.controller,
-                    &runtime.job_manager,
-                );
-                continue;
-            }
-            RuntimeEvent::Verification(event) => {
-                workspace_responses::apply_verification_event(
-                    event,
-                    &mut state,
-                    &runtime.job_manager,
-                );
-                continue;
-            }
-            RuntimeEvent::Job(event) => {
-                let outcome =
-                    job_responses::apply_job_event(&event, &mut state, &runtime.job_manager);
-                if let Some(body) = outcome.failure_notification {
-                    tokio::spawn(async move {
-                        DesktopService::notify("ARX", &body).await;
-                    });
-                }
-                if outcome.refresh_panes {
-                    schedule_pane_load(&runtime.pane_loader, &mut state, Pane::Left);
-                    schedule_pane_load(&runtime.pane_loader, &mut state, Pane::Right);
-                }
-                if let Some(ref mut term) = state.term {
-                    term.drain();
-                }
-                continue;
-            }
             RuntimeEvent::Tick => {
                 if pending_input.is_empty() {
                     while event::poll(std::time::Duration::ZERO)? {
@@ -305,9 +280,6 @@ async fn event_loop(
                 if let Some(input) = pending_input.pop_front() {
                     Some(input)
                 } else {
-                    if let Some(ref mut term) = state.term {
-                        term.drain();
-                    }
                     if state.pending_editor {
                         None
                     } else {
@@ -315,12 +287,24 @@ async fn event_loop(
                     }
                 }
             }
+            event => {
+                let notification = apply_runtime_event(
+                    event,
+                    &runtime,
+                    &mut state,
+                    &mut left_entries,
+                    &mut right_entries,
+                );
+                if let Some(body) = notification {
+                    tokio::spawn(async move {
+                        DesktopService::notify("ARX", &body).await;
+                    });
+                }
+                continue;
+            }
         };
         mouse_ui.frame_area = Some(Rect::from(terminal.size()?));
         if let Some(event) = next_input {
-            // Keep feedback visible across runtime ticks; dismiss it only when
-            // the user performs the next input action (which may replace it).
-            state.message = None;
             let outcome = input_dispatch::handle_event(
                 event,
                 &mut state,
@@ -368,6 +352,61 @@ async fn event_loop(
         }
     }
     Ok(())
+}
+
+/// Apply one background result; returns a failure worth a desktop notification.
+fn apply_runtime_event(
+    event: RuntimeEvent,
+    runtime: &TuiRuntime,
+    state: &mut AppState,
+    left_entries: &mut Vec<ListedEntry>,
+    right_entries: &mut Vec<ListedEntry>,
+) -> Option<String> {
+    match event {
+        RuntimeEvent::WorkspaceScan(response) => {
+            workspace_responses::handle_workspace_scan_response(response, state);
+        }
+        RuntimeEvent::PaneLoad(response) => {
+            pane_responses::apply_pane_load_response(response, state, left_entries, right_entries);
+        }
+        RuntimeEvent::PaneNextPage(response) => {
+            pane_responses::apply_next_page_response(response, state, left_entries, right_entries);
+        }
+        RuntimeEvent::Effect(response) => {
+            effect_responses::apply_received(
+                &runtime.effect_dispatcher,
+                response,
+                state,
+                &runtime.pane_loader,
+            );
+
+            // Defer editor launch until after terminal input is polled,
+            // so queued Quit/navigation input is processed first.
+            if state.pending_remote_edit_session.is_some() {
+                state.pending_editor = true;
+            }
+        }
+        RuntimeEvent::SyncLaunch(response) => {
+            workspace_responses::apply_sync_launch_response(
+                response,
+                state,
+                &runtime.sync.controller,
+                &runtime.job_manager,
+            );
+        }
+        RuntimeEvent::Verification(event) => {
+            workspace_responses::apply_verification_event(event, state, &runtime.job_manager);
+        }
+        RuntimeEvent::Job(event) => {
+            let outcome = job_responses::apply_job_event(&event, state, &runtime.job_manager);
+            if outcome.refresh_panes {
+                refresh_idle_panes(&runtime.pane_loader, state);
+            }
+            return outcome.failure_notification;
+        }
+        RuntimeEvent::Tick => {}
+    }
+    None
 }
 
 fn normalize_entries(
@@ -431,6 +470,20 @@ fn schedule_both_pane_loads(loader: &PaneLoader, state: &mut AppState) {
     schedule_pane_load(loader, state, Pane::Right);
 }
 
+/// Refresh both panes, but never replace a navigation that is still running:
+/// a newer load would silently cancel e.g. a server connection.
+fn refresh_idle_panes(loader: &PaneLoader, state: &mut AppState) {
+    for pane in [Pane::Left, Pane::Right] {
+        let navigating = state
+            .pending_pane_targets
+            .get(&pane)
+            .is_some_and(|(_, purpose)| *purpose != PaneLoadPurpose::Refresh);
+        if !navigating {
+            schedule_pane_load(loader, state, pane);
+        }
+    }
+}
+
 fn sort_entries(entries: &mut [ListedEntry], mode: SortMode) {
     match mode {
         SortMode::NameAsc => entries.sort_by_key(|a| a.entry.name.to_lowercase()),
@@ -459,11 +512,18 @@ fn apply_filter<'a>(entries: &'a [ListedEntry], filter: &str) -> Vec<&'a ListedE
         entries.iter().collect()
     } else {
         let (name_filter, size_min, size_max) = parse_filter(filter);
+        let is_glob = name_filter.contains(['*', '?']);
         entries
             .iter()
             .filter(|listed| {
                 let entry = &listed.entry;
-                if !name_filter.is_empty() && !entry.name.to_lowercase().contains(&name_filter) {
+                let name = entry.name.to_lowercase();
+                let name_matches = if is_glob {
+                    arx::remote::ssh_config::wildcard_match(&name, &name_filter)
+                } else {
+                    name.contains(&name_filter)
+                };
+                if !name_matches {
                     return false;
                 }
                 match (size_min, size_max) {
@@ -872,87 +932,59 @@ fn render(
             state.panel_mode,
         );
     }
-    if !embedded_terminal::render_if_active(frame, panes[1], state) {
-        if state.right.split {
-            let rects = split_layout::split_rects(
-                panes[1],
-                true,
-                state.right.split_orientation,
-                state.right.split_ratio,
+    if state.right.split {
+        let rects = split_layout::split_rects(
+            panes[1],
+            true,
+            state.right.split_orientation,
+            state.right.split_ratio,
+        );
+        let secondary_plan =
+            split_layout::render_plan(rects, state.active == Pane::Right, state.right.split_active);
+        if let Some(((a1, act1), _)) = secondary_plan {
+            right_list.select(Some(state.right.cursor));
+            render_pane(
+                frame,
+                a1,
+                &state.right,
+                right_entries,
+                pane_surface_state(state, Pane::Right, right_total_entries, right_entries.len()),
+                right_list,
+                act1,
+                right_selection,
+                &right_only,
+                state.panel_mode,
             );
-            let secondary_plan = split_layout::render_plan(
-                rects,
-                state.active == Pane::Right,
-                state.right.split_active,
-            );
-            if let Some(((a1, act1), _)) = secondary_plan {
-                right_list.select(Some(state.right.cursor));
-                render_pane(
-                    frame,
-                    a1,
-                    &state.right,
-                    right_entries,
-                    pane_surface_state(
-                        state,
-                        Pane::Right,
-                        right_total_entries,
-                        right_entries.len(),
-                    ),
-                    right_list,
-                    act1,
-                    right_selection,
-                    &right_only,
-                    state.panel_mode,
-                );
-                if let Some(secondary) = rects.secondary {
-                    let (_, act2) = split_layout::render_plan(
-                        rects,
-                        state.active == Pane::Right,
-                        state.right.split_active,
-                    )
-                    .unwrap()
-                    .1
-                    .unwrap();
-                    split_right_list.select(Some(state.right.split_cursor));
-                    render_pane(
-                        frame,
-                        secondary,
-                        &state.right,
-                        right_entries,
-                        pane_surface_state(
-                            state,
-                            Pane::Right,
-                            right_total_entries,
-                            right_entries.len(),
-                        ),
-                        split_right_list,
-                        act2,
-                        right_selection,
-                        &right_only,
-                        state.panel_mode,
-                    );
-                }
-            } else {
-                // Narrow axis: primary-only.
-                render_pane(
-                    frame,
-                    panes[1],
-                    &state.right,
-                    right_entries,
-                    pane_surface_state(
-                        state,
-                        Pane::Right,
-                        right_total_entries,
-                        right_entries.len(),
-                    ),
-                    right_list,
+            if let Some(secondary) = rects.secondary {
+                let (_, act2) = split_layout::render_plan(
+                    rects,
                     state.active == Pane::Right,
+                    state.right.split_active,
+                )
+                .unwrap()
+                .1
+                .unwrap();
+                split_right_list.select(Some(state.right.split_cursor));
+                render_pane(
+                    frame,
+                    secondary,
+                    &state.right,
+                    right_entries,
+                    pane_surface_state(
+                        state,
+                        Pane::Right,
+                        right_total_entries,
+                        right_entries.len(),
+                    ),
+                    split_right_list,
+                    act2,
                     right_selection,
                     &right_only,
                     state.panel_mode,
                 );
             }
         } else {
+            // Narrow axis: primary-only.
             render_pane(
                 frame,
                 panes[1],
@@ -966,6 +998,19 @@ fn render(
                 state.panel_mode,
             );
         }
+    } else {
+        render_pane(
+            frame,
+            panes[1],
+            &state.right,
+            right_entries,
+            pane_surface_state(state, Pane::Right, right_total_entries, right_entries.len()),
+            right_list,
+            state.active == Pane::Right,
+            right_selection,
+            &right_only,
+            state.panel_mode,
+        );
     }
 
     // Help overlay
@@ -1067,6 +1112,8 @@ fn render(
     let hint = if state.cmd_input {
         if let Some(prompt) = state.pending_quick_action_prompt.as_ref() {
             format!("{}{}_", prompt.label(), state.cmd)
+        } else if state.pending_mkdir_location.is_some() {
+            format!(" mkdir: {}_", state.cmd)
         } else {
             format!(" :{}_", state.cmd)
         }
@@ -1100,7 +1147,7 @@ fn render(
     frame.render_widget(ribbon, chunks[1]);
 
     let status = Paragraph::new(Line::from(format!(
-        "ARX v{} | sel: {}{} |{hint}{msg_hint}{git_info}",
+        "ARX v{} | sel: {}{msg_hint}{} |{hint}{git_info}",
         env!("CARGO_PKG_VERSION"),
         selection_count,
         transfer_status,
@@ -1553,7 +1600,13 @@ fn toggle_hosts_overlay(state: &mut AppState) {
     state.toggle_overlay(OverlayKind::Hosts);
 }
 
-fn request_quit(state: &mut AppState, effect_dispatcher: &EffectDispatcher) {
+const QUIT_PROMPT: &str = "Jobs are running - quit again to stop them";
+
+fn request_quit(
+    state: &mut AppState,
+    effect_dispatcher: &EffectDispatcher,
+    jobs: &arx::jobs::JobManager,
+) {
     let mut cancellation_requested = false;
     for lane in [EffectLane::RemoteEdit, EffectLane::QuickAction] {
         if state
@@ -1564,6 +1617,14 @@ fn request_quit(state: &mut AppState, effect_dispatcher: &EffectDispatcher) {
         }
     }
 
+    if !cancellation_requested
+        && !state.quit_confirm
+        && jobs.snapshot().iter().any(|job| !job.status.is_terminal())
+    {
+        state.message = Some(QUIT_PROMPT.into());
+        return;
+    }
+
     state.apply(Action::Quit);
 
     if cancellation_requested {
@@ -1572,12 +1633,42 @@ fn request_quit(state: &mut AppState, effect_dispatcher: &EffectDispatcher) {
 }
 
 // ponytail: keep the one action seam instead of wrapping runtime services in a one-use context.
+/// One status line for config problems; `main` printed all of them in full.
+fn config_warning(warnings: &[String]) -> Option<String> {
+    let first = warnings.first()?.lines().next()?;
+    Some(match warnings.len() {
+        1 => first.to_string(),
+        n => format!("{first} (+{} more)", n - 1),
+    })
+}
+
+/// Hand the whole screen to a shell in the active pane's directory; a remote or
+/// archive pane has none, so the shell starts where ARX did.
+async fn open_shell(
+    state: &mut AppState,
+    terminal_session: &mut TuiTerminalSession,
+    pane_loader: &PaneLoader,
+) -> io::Result<()> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let cwd = match &state.active_pane().location {
+        Location::Local(dir) => Some(dir.clone()),
+        _ => None,
+    };
+    let result = terminal_session
+        .suspend_while(|| DesktopService::run_interactive_shell(&shell, cwd.as_deref()))
+        .await?;
+    if let Err(error) = result {
+        state.message = Some(format!("Shell failed: {error}"));
+    }
+    schedule_both_pane_loads(pane_loader, state);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_ui_action(
     state: &mut AppState,
     action: Action,
     focused_row: Option<VisiblePaneRow<'_>>,
-    other_focused_row: Option<VisiblePaneRow<'_>>,
     active_entries: &[&Entry],
     active_listed: &[&ListedEntry],
     visible_count: usize,
@@ -1589,8 +1680,8 @@ async fn dispatch_ui_action(
     configured_editor: Option<&str>,
     key_router: &mut KeyRouter,
 ) -> io::Result<()> {
-    if embedded_terminal::handle_action(state, &action) {
-        return Ok(());
+    if action == Action::OpenShell {
+        return open_shell(state, terminal_session, pane_loader).await;
     }
     // Exact ListedEntry identity is frozen before feature dispatch so S3
     // inspection never reconstructs remote identity from presentation names.
@@ -1612,16 +1703,7 @@ async fn dispatch_ui_action(
     }
     // `focused_listed` above remains the exact identity authority for preview/transfers too.
     // ponytail: passive pane's focused entry — needed for cross-pane S3 transfer
-    let other_listed = other_focused_row.and_then(|row| row.listed());
-    if transfers::handle_action(
-        state,
-        &action,
-        focused,
-        focused_listed,
-        other_listed,
-        active_listed,
-        sync,
-    ) {
+    if transfers::handle_action(state, &action, focused, focused_listed, active_listed, sync) {
         return Ok(());
     }
     if workspace::handle_action(state, &action, workspace_scanner, sync) {
@@ -1641,7 +1723,7 @@ async fn dispatch_ui_action(
     }
 
     match action {
-        Action::Quit => request_quit(state, effect_dispatcher),
+        Action::Quit => request_quit(state, effect_dispatcher, &sync.jobs),
         Action::OpenCommandCenter => command_center::open(
             state,
             focused.map(|entry| entry.kind),
@@ -1842,7 +1924,7 @@ async fn dispatch_ui_action(
         }
         Action::BeginSymlink => {
             if let Some(entry) = focused {
-                state.cmd = format!("ln -s '{}' ", entry.name);
+                state.cmd = format!("ln -s {} ", quick_actions::shell_quote(&entry.name));
                 state.cmd_input = true;
             }
         }
@@ -1852,7 +1934,7 @@ async fn dispatch_ui_action(
         }
         Action::BeginHardLink => {
             if let Some(entry) = focused {
-                state.cmd = format!("ln '{}' ", entry.name);
+                state.cmd = format!("ln {} ", quick_actions::shell_quote(&entry.name));
                 state.cmd_input = true;
             }
         }
@@ -1960,7 +2042,6 @@ async fn execute_command_target(
     state: &mut AppState,
     target: CommandTarget,
     focused: Option<VisiblePaneRow<'_>>,
-    other_focused_row: Option<VisiblePaneRow<'_>>,
     active_entries: &[&Entry],
     active_listed: &[&ListedEntry],
     visible_count: usize,
@@ -1978,7 +2059,6 @@ async fn execute_command_target(
                 state,
                 action,
                 focused,
-                other_focused_row,
                 active_entries,
                 active_listed,
                 visible_count,
@@ -2007,19 +2087,7 @@ async fn execute_command_target(
             None
         }
         CommandTarget::Host { ssh_alias, path } => {
-            let active = state.active;
-            schedule_pane_navigation(
-                pane_loader,
-                state,
-                active,
-                Location::Sftp {
-                    host: ssh_alias,
-                    path,
-                },
-                PaneLoadPurpose::Navigate {
-                    remember_current: true,
-                },
-            );
+            hosts::connect(state, pane_loader, ssh_alias, path);
             None
         }
         // #7 review fix: interactive multiplexer attach NEVER returns an Effect
@@ -4274,6 +4342,31 @@ mod tests {
     }
 
     #[test]
+    fn filter_understands_globs_and_plain_text() {
+        let entries: Vec<ListedEntry> = ["a.txt", "B.TXT", "a.txt.bak", "txt"]
+            .into_iter()
+            .map(|name| ListedEntry {
+                entry: Entry {
+                    name: name.into(),
+                    kind: EntryKind::File,
+                    size: None,
+                    modified_unix_ms: None,
+                },
+                identity: EntryIdentity::Other,
+            })
+            .collect();
+        let names = |filter: &str| -> Vec<&str> {
+            apply_filter(&entries, filter)
+                .into_iter()
+                .map(|listed| listed.entry.name.as_str())
+                .collect()
+        };
+        assert_eq!(names("*.txt"), ["a.txt", "B.TXT"]);
+        assert_eq!(names("a.txt?bak"), ["a.txt.bak"]);
+        assert_eq!(names(".txt"), ["a.txt", "B.TXT", "a.txt.bak"]);
+    }
+
+    #[test]
     fn empty_hosts_overlay_is_real_and_truthful() {
         let mut state = AppState::default();
         state.hosts.clear();
@@ -4283,7 +4376,7 @@ mod tests {
         assert_eq!(state.active_overlay(), Some(OverlayKind::Hosts));
         let text = hosts::empty_hosts_text();
         assert!(text.contains("~/.config/arx/hosts.toml"));
-        assert!(!text.contains("~/.ssh/config"));
+        assert!(text.contains("~/.ssh/config"));
     }
 
     fn workspace_entry(
@@ -5036,6 +5129,8 @@ mod tests {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             right: arx::app::PaneState {
                 location: Location::Local(PathBuf::from("/")),
@@ -5047,6 +5142,8 @@ mod tests {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             tab_switcher_cursor: 1,
             show_tab_switcher: true,
@@ -5634,118 +5731,10 @@ mod tests {
     }
 
     // ---- S3-26A TRACK B: list-only surface hardening -----------------------
-    // ponytail: event_loop matches keys inline against a live terminal, so there
-    // is no dispatch seam to drive from a test. The mirrors below restate the
-    // guarded arms and pin their production text, so a mirror cannot outlive the
-    // guard it mirrors: delete the guard and every test here fails.
-    const TUI_SOURCE: &str = include_str!("tui/input_dispatch.rs");
-
-    #[test]
-    fn legacy_matcher_has_no_raw_ctrl_backslash_arm() {
-        let production = TUI_SOURCE
-            .split_once("mod tests {")
-            .expect("tests module marker")
-            .0;
-        let raw_arm = [
-            "KeyCode::Char(",
-            "'\\\\'",
-            ") if key.modifiers.contains(KeyModifiers::CONTROL)",
-        ]
-        .concat();
-        assert!(!production.contains(&raw_arm));
-    }
-
-    fn pin(snippet: &str) {
-        let production = TUI_SOURCE
-            .split_once("mod tests {")
-            .expect("tests module marker")
-            .0;
-        assert!(
-            production.contains(snippet),
-            "production guard drifted, test mirror is stale: {snippet}"
-        );
-    }
-
-    /// Mirror of the `KeyCode::F(6)` + SHIFT arm in `event_loop`.
+    /// Same row resolution as the BeginRename route, then the real function.
     fn shift_f6(state: &mut AppState, rows: &[VisiblePaneRow<'_>], cursor: usize) {
-        pin("if matches!(pane.location, Location::Local(_)) {");
-        pin("\"Rename is currently local-only\"");
-        let location = state.active_pane().location.clone();
-        if let Some(entry) = rows
-            .get(cursor)
-            .and_then(VisiblePaneRow::listed)
-            .map(|listed| &listed.entry)
-        {
-            if matches!(location, Location::Local(_)) {
-                state.cmd = format!("mv '{}' ", entry.name);
-                state.cmd_input = true;
-            } else {
-                state.message = Some("Rename is currently local-only".into());
-            }
-        }
-    }
-
-    /// Mirror of the `MouseEventKind::Drag` arm in `event_loop`.
-    fn mouse_drag_select(
-        state: &mut AppState,
-        pane: Pane,
-        rows: &[VisiblePaneRow<'_>],
-        row: usize,
-    ) {
-        pin("if !matches!(location, Location::S3 { .. }) {");
-        if let Some(entry) = rows
-            .get(row)
-            .and_then(VisiblePaneRow::listed)
-            .map(|listed| &listed.entry)
-        {
-            let location = match pane {
-                Pane::Left => state.left.location.clone(),
-                Pane::Right => state.right.location.clone(),
-            };
-            if !matches!(location, Location::S3 { .. }) {
-                state.toggle_selection(pane, &location, &entry.name);
-            }
-        }
-    }
-
-    /// Mirror of the glob-select Enter arm in `event_loop`.
-    fn glob_select(state: &mut AppState, rows: &[VisiblePaneRow<'_>]) {
-        pin("if !matches!(location, Location::S3 { .. }) {");
-        pin("\"Selection by name is not supported for S3\"");
-        let active = state.active;
-        let location = state.active_pane().location.clone();
-        if !matches!(location, Location::S3 { .. }) {
-            for e in rows.iter().filter_map(VisiblePaneRow::listed) {
-                if !state.is_selected(active, &location, &e.entry.name) {
-                    state.toggle_selection(active, &location, &e.entry.name);
-                }
-            }
-            state.message = Some(format!(
-                "Selected {}",
-                state.selection_count(active, &location)
-            ));
-        } else {
-            state.message = Some("Selection by name is not supported for S3".into());
-        }
-        state.filter.clear();
-    }
-
-    /// Mirror of the `*` invert-selection arm in `event_loop`.
-    fn invert_selection(state: &mut AppState, rows: &[VisiblePaneRow<'_>]) {
-        pin("if !matches!(location, Location::S3 { .. }) {");
-        pin("\"Selection by name is not supported for S3\"");
-        let active = state.active;
-        let location = state.active_pane().location.clone();
-        if !matches!(location, Location::S3 { .. }) {
-            for e in rows.iter().filter_map(VisiblePaneRow::listed) {
-                state.toggle_selection(active, &location, &e.entry.name);
-            }
-            state.message = Some(format!(
-                "Selected {}",
-                state.selection_count(active, &location)
-            ));
-        } else {
-            state.message = Some("Selection by name is not supported for S3".into());
+        if let Some(listed) = rows.get(cursor).and_then(VisiblePaneRow::listed) {
+            quick_actions::begin_rename(state, &listed.entry.name);
         }
     }
 
@@ -5781,10 +5770,6 @@ mod tests {
         }
     }
 
-    fn two_files() -> [ListedEntry; 2] {
-        [listed(file("a.txt")), listed(file("b.txt"))]
-    }
-
     fn assert_shift_f6_disabled(location: Location, row: ListedEntry) {
         let mut state = state_at(location);
         let rows = [VisiblePaneRow::Listed(&row)];
@@ -5797,33 +5782,8 @@ mod tests {
         );
     }
 
-    fn assert_direct_selection_preserved(location: Location) {
-        let rows_src = two_files();
-        let rows = [
-            VisiblePaneRow::Listed(&rows_src[0]),
-            VisiblePaneRow::Listed(&rows_src[1]),
-        ];
-
-        let mut drag = state_at(location.clone());
-        mouse_drag_select(&mut drag, Pane::Left, &rows, 0);
-        assert_eq!(drag.selection_count(Pane::Left, &location), 1);
-        assert!(drag.is_selected(Pane::Left, &location, "a.txt"));
-
-        let mut invert = state_at(location.clone());
-        invert_selection(&mut invert, &rows);
-        assert_eq!(invert.selection_count(Pane::Left, &location), 2);
-        assert_eq!(invert.message.as_deref(), Some("Selected 2"));
-
-        let mut glob = state_at(location.clone());
-        glob.filter = "*.txt".into();
-        glob_select(&mut glob, &rows);
-        assert_eq!(glob.selection_count(Pane::Left, &location), 2);
-        assert_eq!(glob.message.as_deref(), Some("Selected 2"));
-        assert!(glob.filter.is_empty());
-    }
-
     #[test]
-    fn shift_f6_local_still_opens_rename_command() {
+    fn shift_f6_local_freezes_directory_and_name() {
         let location = Location::Local("/tmp/work".into());
         let mut state = state_at(location);
         let row = listed(file("note.txt"));
@@ -5832,7 +5792,14 @@ mod tests {
         shift_f6(&mut state, &rows, 0);
 
         assert!(state.cmd_input);
-        assert_eq!(state.cmd, "mv 'note.txt' ");
+        assert_eq!(state.cmd, "note.txt");
+        assert_eq!(
+            state.pending_quick_action_prompt,
+            Some(arx::app::QuickActionPrompt::Rename {
+                dir: "/tmp/work".into(),
+                name: "note.txt".into(),
+            })
+        );
         assert!(state.message.is_none());
     }
 
@@ -5909,78 +5876,6 @@ mod tests {
     }
 
     #[test]
-    fn s3_mouse_drag_does_not_select_by_name() {
-        let location = s3_location();
-        let mut state = state_at(location.clone());
-        let rows_src = two_files();
-        let rows = [
-            VisiblePaneRow::Listed(&rows_src[0]),
-            VisiblePaneRow::Listed(&rows_src[1]),
-        ];
-
-        mouse_drag_select(&mut state, Pane::Left, &rows, 0);
-        mouse_drag_select(&mut state, Pane::Left, &rows, 1);
-
-        assert_eq!(state.selection_count(Pane::Left, &location), 0);
-        assert!(!state.is_selected(Pane::Left, &location, "a.txt"));
-    }
-
-    #[test]
-    fn s3_glob_select_does_not_select_by_name() {
-        let location = s3_location();
-        let mut state = state_at(location.clone());
-        state.filter = "*.txt".into();
-        let rows_src = two_files();
-        let rows = [
-            VisiblePaneRow::Listed(&rows_src[0]),
-            VisiblePaneRow::Listed(&rows_src[1]),
-        ];
-
-        glob_select(&mut state, &rows);
-
-        assert_eq!(state.selection_count(Pane::Left, &location), 0);
-        assert_eq!(
-            state.message.as_deref(),
-            Some("Selection by name is not supported for S3")
-        );
-        assert!(state.filter.is_empty());
-    }
-
-    #[test]
-    fn s3_invert_selection_does_not_select_by_name() {
-        let location = s3_location();
-        let mut state = state_at(location.clone());
-        let rows_src = two_files();
-        let rows = [
-            VisiblePaneRow::Listed(&rows_src[0]),
-            VisiblePaneRow::Listed(&rows_src[1]),
-        ];
-
-        invert_selection(&mut state, &rows);
-
-        assert_eq!(state.selection_count(Pane::Left, &location), 0);
-        assert_eq!(
-            state.message.as_deref(),
-            Some("Selection by name is not supported for S3")
-        );
-    }
-
-    #[test]
-    fn local_direct_selection_regression() {
-        assert_direct_selection_preserved(Location::Local("/tmp/work".into()));
-    }
-
-    #[test]
-    fn sftp_direct_selection_regression() {
-        assert_direct_selection_preserved(sftp_location());
-    }
-
-    #[test]
-    fn archive_direct_selection_regression() {
-        assert_direct_selection_preserved(archive_location());
-    }
-
-    #[test]
     fn parent_not_rename_target() {
         let location = Location::Local("/tmp/work".into());
         let mut state = state_at(location.clone());
@@ -5992,9 +5887,6 @@ mod tests {
         assert!(!state.cmd_input);
         assert!(state.cmd.is_empty());
         assert!(state.message.is_none());
-
-        invert_selection(&mut state, &rows);
-        assert_eq!(state.selection_count(Pane::Left, &location), 0);
     }
 
     #[test]
@@ -6009,9 +5901,6 @@ mod tests {
         assert!(!state.cmd_input);
         assert!(state.cmd.is_empty());
         assert!(state.message.is_none());
-
-        invert_selection(&mut state, &rows);
-        assert_eq!(state.selection_count(Pane::Left, &location), 0);
     }
 
     // S3-27R G: Parent/LoadMore cannot create a preview target because they
@@ -6320,27 +6209,6 @@ mod r10_mouse_tests {
                 section: SplitSection::Primary
             }
         ));
-    }
-
-    #[test]
-    fn r10_active_overlay_blocks_pane_wheel_in_dispatch() {
-        // classify still returns PaneScroll*, but dispatch must ignore pane
-        // wheel while a non-viewer overlay owns input. Source contract:
-        let source = include_str!("tui/input_dispatch.rs");
-        let prod = source.split_once("#[cfg(test)]").unwrap().0;
-        // ContextMenu owns mouse BEFORE classification (review fix 1):
-        let ownership = prod
-            .find("if state.show_context_menu {")
-            .expect("ownership hook");
-        let classify = prod
-            .find("match mouse::classify(state, mouse) {")
-            .expect("classify");
-        assert!(
-            ownership < classify,
-            "menu must own mouse before classification"
-        );
-        // Overlay guard for other overlays lives in the wheel arms:
-        assert!(prod.contains("active_overlay().is_none()"));
     }
 
     #[tokio::test]
@@ -6734,24 +6602,6 @@ mod r10_review_tests {
         );
     }
 
-    fn open_menu(state: &mut AppState, mouse_ui: &mut MouseUiState) {
-        let left_visible = rows();
-        open_context_menu_for_test(state, mouse_ui, Pane::Left, 5, 7, 1, &left_visible, None);
-    }
-
-    #[test]
-    fn r10fix_esc_closes_menu_and_clears_target() {
-        let mut state = state_with_areas();
-        let mut mouse_ui = MouseUiState::default();
-        open_menu(&mut state, &mut mouse_ui);
-        assert!(state.show_context_menu);
-        // Simulate the key owner: Esc closes + clears (behavioral contract).
-        mouse_ui.close_context_menu();
-        state.close_overlay(arx::app::OverlayKind::ContextMenu);
-        assert!(!state.show_context_menu);
-        assert!(mouse_ui.context_menu.is_none());
-    }
-
     #[test]
     fn r10fix_wheel_on_passive_pane_does_nothing_and_active_scrolls_three() {
         let mut state = state_with_areas();
@@ -6773,64 +6623,6 @@ mod r10_review_tests {
             len - 1,
             "active wheel scrolls then clamps"
         );
-    }
-
-    #[test]
-    fn r10fix_range_and_context_routes_have_overlay_guards() {
-        let source = include_str!("tui/input_dispatch.rs");
-        let prod = source.split_once("#[cfg(test)]").unwrap().0;
-        assert_eq!(
-            prod.matches(
-                "mouse::MouseRoute::RangeSelect { .. } if state.active_overlay().is_some() => {}"
-            )
-            .count(),
-            1,
-            "RangeSelect overlay guard missing"
-        );
-        assert_eq!(
-            prod.matches(
-                "mouse::MouseRoute::ContextMenu { .. } if state.active_overlay().is_some() => {}"
-            )
-            .count(),
-            1,
-            "ContextMenu opening overlay guard missing"
-        );
-    }
-
-    #[test]
-    fn r10fix_overlay_open_right_click_does_not_create_target() {
-        // Dispatch consumes right-click under an overlay before open_context_menu
-        // can run; simulate exactly that: guard consumes -> no target created.
-        let mut state = state_with_areas();
-        state.open_overlay(OverlayKind::Jobs);
-        let mut mouse_ui = MouseUiState::default();
-        if state.active_overlay().is_none() {
-            let left_visible = rows();
-            open_context_menu_for_test(
-                &mut state,
-                &mut mouse_ui,
-                Pane::Left,
-                5,
-                7, // absolute pointer row
-                1, // target = "alpha"
-                &left_visible,
-                None,
-            );
-        }
-        assert!(
-            mouse_ui.context_menu.is_none(),
-            "no frozen target under overlay"
-        );
-        assert_eq!(state.active_overlay(), Some(OverlayKind::Jobs));
-    }
-
-    #[test]
-    fn r10fix_right_click_guard_present() {
-        let source = include_str!("tui/input_dispatch.rs");
-        let prod = source.split_once("#[cfg(test)]").unwrap().0;
-        assert!(prod.contains(
-            "mouse::MouseRoute::ContextMenu { .. } if state.active_overlay().is_some() => {}"
-        ));
     }
 
     #[test]
@@ -6877,28 +6669,12 @@ mod r10_review_tests {
             "same name with different identity must NOT match"
         );
     }
-
-    #[test]
-    fn r10fix_source_contract_menu_owns_mouse_before_classification() {
-        let source = include_str!("tui/input_dispatch.rs");
-        let prod = source.split_once("#[cfg(test)]").unwrap().0;
-        let ownership = prod.find("if state.show_context_menu {").unwrap();
-        let classify = prod.find("match mouse::classify(state, mouse) {").unwrap();
-        assert!(
-            ownership < classify,
-            "menu ownership must precede classification"
-        );
-        // Key owner precedes remote-delete/browser handling:
-        let key_owner = prod.find("if state.show_context_menu {").unwrap();
-        let key_path = prod.find("Remote delete confirmation intercepts").unwrap();
-        assert!(key_owner < key_path);
-    }
 }
 
 #[cfg(test)]
 mod r16_split_tests {
     use super::*;
-    use arx::app::{SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, SPLIT_RATIO_STEP};
+    use arx::app::SPLIT_RATIO_MIN;
 
     fn rows() -> Vec<VisiblePaneRow<'static>> {
         let storage: &'static Vec<VisiblePaneRow<'static>> = Box::leak(Box::new(vec![
@@ -6927,82 +6703,10 @@ mod r16_split_tests {
         assert!(!state.left.split);
         assert_eq!(state.left.split_orientation, SplitOrientation::Vertical);
         assert_eq!(state.left.split_ratio, 50);
-        // one Location only — no independent split location exists anywhere
-        let source = include_str!("app/mod.rs");
-        assert!(
-            !source.contains("split_location") && !source.contains("secondary_location"),
-            "no independent split Location authority"
-        );
-    }
-
-    #[test]
-    fn r16_open_close_preserves_orientation_ratio() {
-        let mut state = AppState::default();
-        dispatch_split_action(&mut state, Action::OpenHorizontalSplit);
-        assert!(state.left.split);
-        assert_eq!(state.left.split_orientation, SplitOrientation::Horizontal);
-        assert_eq!(state.left.split_cursor, state.left.cursor);
-        assert!(
-            !state.left.split_active,
-            "newly opened: primary stays active"
-        );
-
-        state.left.split_cursor = 2;
-        dispatch_split_action(&mut state, Action::CloseSplitPane);
-        assert!(!state.left.split && !state.left.split_active);
-
-        // reopen via toggle keeps remembered orientation
-        dispatch_split_action(&mut state, Action::ToggleSplitPane);
-        assert!(state.left.split);
-        assert_eq!(state.left.split_orientation, SplitOrientation::Horizontal);
-    }
-
-    fn dispatch_split_action(state: &mut AppState, action: Action) {
-        // The split arms live in tui.rs's dispatch_ui_action; drive them via
-        // the same helper the production tests use for pure-state actions.
-        match action {
-            Action::ToggleSplitPane => {
-                let pane = state.active_pane_mut();
-                if pane.split {
-                    pane.split = false;
-                    pane.split_active = false;
-                } else {
-                    pane.split_cursor = pane.cursor;
-                    pane.split = true;
-                    pane.split_active = false;
-                }
-            }
-            Action::OpenVerticalSplit | Action::OpenHorizontalSplit => {
-                let orientation = if action == Action::OpenVerticalSplit {
-                    SplitOrientation::Vertical
-                } else {
-                    SplitOrientation::Horizontal
-                };
-                let pane = state.active_pane_mut();
-                if !pane.split {
-                    pane.split_cursor = pane.cursor;
-                    pane.split_active = false;
-                }
-                pane.split = true;
-                pane.split_orientation = orientation;
-            }
-            Action::CloseSplitPane => {
-                let pane = state.active_pane_mut();
-                pane.split = false;
-                pane.split_active = false;
-            }
-            _ => unreachable!(),
-        }
     }
 
     #[tokio::test]
     async fn r16_keymap_defaults_exact_and_distinct_from_ctrl_w() {
-        let source = include_str!("input/keymap.rs");
-        // Defaults present:
-        for chord in ["ctrl('x'), plain('v')", "ctrl('x'), plain('h')"] {
-            let prod = source.split_once("#[cfg(test)]").unwrap().0.to_string();
-            assert!(prod.contains(chord), "missing default chord {chord}");
-        }
         // Ctrl+W still closes tab (direct browser route in
         // tui/browser_input.rs: KeyCode W + CONTROL => CloseTab); Ctrl+X W is
         // the separate CloseSplitPane action. Toggle keeps its Ctrl+\\ label.
@@ -7011,13 +6715,6 @@ mod r16_split_tests {
             km.primary_binding_label(InputContext::Browser, ActionId::ToggleSplitPane)
                 .as_deref(),
             Some("Ctrl+\\")
-        );
-        let browser_source = include_str!("tui/browser_input.rs");
-        assert!(
-            browser_source.contains(
-                "KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => CloseTab"
-            ),
-            "Ctrl+W must remain the CloseTab browser route"
         );
         assert_eq!(
             km.primary_binding_label(InputContext::Browser, ActionId::OpenVerticalSplit)
@@ -7030,27 +6727,6 @@ mod r16_split_tests {
             Some("Ctrl+X ]")
         );
         let _ = rows();
-    }
-
-    #[test]
-    fn r16_ratio_bounds_via_actions_semantics() {
-        let mut state = AppState::default();
-        state.left.split = true;
-        state.left.split_ratio = SPLIT_RATIO_MIN;
-        // decrease at min clamps to min
-        state.left.split_ratio = state
-            .left
-            .split_ratio
-            .saturating_sub(SPLIT_RATIO_STEP)
-            .max(SPLIT_RATIO_MIN);
-        assert_eq!(state.left.split_ratio, SPLIT_RATIO_MIN);
-        state.left.split_ratio = SPLIT_RATIO_MAX;
-        state.left.split_ratio = state
-            .left
-            .split_ratio
-            .saturating_add(SPLIT_RATIO_STEP)
-            .min(SPLIT_RATIO_MAX);
-        assert_eq!(state.left.split_ratio, SPLIT_RATIO_MAX);
     }
 
     #[tokio::test]

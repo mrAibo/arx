@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,11 +13,7 @@ const CHILD_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 const METADATA_LIMIT: usize = 64 * 1024;
 
 fn validate_member(member: &str) -> io::Result<()> {
-    if member.is_empty()
-        || !Path::new(member)
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-    {
+    if !crate::vfs::archive::is_safe_member_path(member) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "archive member path must be relative and traversal-free",

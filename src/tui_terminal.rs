@@ -100,11 +100,26 @@ pub(crate) struct TuiTerminalSession<O: TerminalOps = CrosstermTerminalOps> {
     mouse_active: bool,
     mouse_cleanup_pending: bool,
     cursor_restore_pending: bool,
+    repaint_pending: bool,
 }
 
 impl TuiTerminalSession<CrosstermTerminalOps> {
     pub(crate) fn enter() -> io::Result<Self> {
         Self::enter_with(CrosstermTerminalOps)
+    }
+
+    /// A session that never touched the real terminal.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            ops: CrosstermTerminalOps,
+            raw_active: false,
+            alternate_active: false,
+            mouse_active: false,
+            mouse_cleanup_pending: false,
+            cursor_restore_pending: false,
+            repaint_pending: false,
+        }
     }
 }
 
@@ -117,6 +132,7 @@ impl<O: TerminalOps> TuiTerminalSession<O> {
             mouse_active: false,
             mouse_cleanup_pending: false,
             cursor_restore_pending: false,
+            repaint_pending: false,
         };
         if let Err(error) = session.acquire() {
             let _ = session.restore();
@@ -170,7 +186,15 @@ impl<O: TerminalOps> TuiTerminalSession<O> {
             let _ = self.restore();
             return Err(error);
         }
+        self.repaint_pending = true;
         Ok(())
+    }
+
+    /// True once after another program had the screen. ratatui only draws what
+    /// changed, so the next frame must start from a cleared screen.
+    #[allow(dead_code)] // tests/multiplexer_terminal_physical.rs includes this file
+    pub(crate) fn take_repaint(&mut self) -> bool {
+        std::mem::take(&mut self.repaint_pending)
     }
 
     pub(crate) fn restore(&mut self) -> io::Result<()> {
@@ -628,6 +652,8 @@ mod tests {
             .await
             .unwrap();
         assert!(external.is_err());
+        assert!(session.take_repaint());
+        assert!(!session.take_repaint());
         assert_eq!(
             handle.calls(),
             vec![

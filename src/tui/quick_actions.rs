@@ -61,13 +61,15 @@ pub(super) fn quick_action_refresh_location(
 ) -> Option<Location> {
     let may_have_mutated = match event {
         EffectEvent::QuickActionFinished { result } => match result {
-            Ok(QuickActionOutcome::Touched { .. }) | Ok(QuickActionOutcome::Compressed { .. }) => {
-                true
-            }
+            Ok(
+                QuickActionOutcome::Touched { .. }
+                | QuickActionOutcome::Compressed { .. }
+                | QuickActionOutcome::Renamed { .. },
+            ) => true,
             Ok(QuickActionOutcome::Sha256 { .. }) => false,
             Err(failure) => matches!(
                 failure.action,
-                QuickActionKind::Touch | QuickActionKind::CompressTarGz
+                QuickActionKind::Touch | QuickActionKind::CompressTarGz | QuickActionKind::Rename
             ),
         },
         _ => false,
@@ -170,6 +172,26 @@ pub(super) fn handle_action(
     true
 }
 
+/// Shift+F6: ask for a new name; the directory and old name are frozen here.
+pub(super) fn begin_rename(state: &mut AppState, name: &str) {
+    let Location::Local(dir) = state.active_pane().location.clone() else {
+        state.message = Some("Rename is currently local-only".into());
+        return;
+    };
+    state.pending_mkdir_location = None;
+    state.pending_quick_action_prompt = Some(QuickActionPrompt::Rename {
+        dir,
+        name: name.into(),
+    });
+    state.cmd = name.into();
+    state.cmd_input = true;
+}
+
+/// Quote one word for `sh`.
+pub(super) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 pub(super) fn submit_prompt(
     state: &mut AppState,
     prompt: QuickActionPrompt,
@@ -200,6 +222,20 @@ pub(super) fn submit_prompt(
                 },
                 location,
                 "Compressing to tar.gz…",
+            )
+        }
+        QuickActionPrompt::Rename { dir, name } => {
+            // The old name may be selected; do not leave a stale selection behind.
+            state.clear_selection();
+            let location = Location::Local(dir.clone());
+            (
+                QuickActionRequest::Rename {
+                    dir,
+                    name,
+                    new_name: command,
+                },
+                location,
+                "Renaming…",
             )
         }
     };

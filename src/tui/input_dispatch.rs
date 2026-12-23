@@ -37,13 +37,13 @@ pub(super) async fn handle_event(
     key_router: &mut KeyRouter,
 ) -> io::Result<InputDispatchOutcome> {
     let mut entry_mutation = EntryMutation::None;
+    // Feedback stays until the next input, and so does an offered quit.
+    let previous = state.message.take();
+    state.quit_confirm = previous.as_deref() == Some(QUIT_PROMPT);
     if matches!(&event, Event::Key(_) | Event::Mouse(_)) {
         state.dismiss_session_callout();
     }
     match event {
-        Event::Key(key) if state.show_terminal && state.active == Pane::Right => {
-            embedded_terminal::handle_key(&mut *state, key);
-        }
         Event::Mouse(mouse) => {
             // #10 review fix: while the context menu is open it is the FIRST
             // mouse owner — before CommandBar hitboxes and pane classification.
@@ -64,6 +64,17 @@ pub(super) async fn handle_event(
                     key_router,
                 )
                 .await?;
+                return Ok(InputDispatchOutcome {
+                    flow: InputFlow::ContinueLoop,
+                    entry_mutation: EntryMutation::None,
+                });
+            }
+            // An open prompt or delete question belongs to the pane it was started
+            // from: a click must not switch panes underneath it.
+            if state.cmd_input
+                || state.pending_delete.is_some()
+                || state.pending_webdav_delete.is_some()
+            {
                 return Ok(InputDispatchOutcome {
                     flow: InputFlow::ContinueLoop,
                     entry_mutation: EntryMutation::None,
@@ -95,11 +106,6 @@ pub(super) async fn handle_event(
                         }
                     };
                     let focused = rows.get(cursor).copied();
-                    let other_focused_row = if state.active == Pane::Left {
-                        right_visible.get(state.right.cursor).copied()
-                    } else {
-                        left_visible.get(state.left.cursor).copied()
-                    };
                     let visible_count = entries.len();
                     let active_listed: Vec<&ListedEntry> =
                         rows.iter().filter_map(|row| row.listed()).collect();
@@ -109,7 +115,6 @@ pub(super) async fn handle_event(
                             &mut *state,
                             action,
                             focused,
-                            other_focused_row,
                             entries,
                             &active_listed,
                             visible_count,
@@ -283,7 +288,6 @@ pub(super) async fn handle_event(
                             &mut *state,
                             Action::ConfirmRemoteDelete,
                             None, // no focused entry during confirmation
-                            None,
                             &[],
                             &[],
                             0,
@@ -305,7 +309,6 @@ pub(super) async fn handle_event(
                         dispatch_ui_action(
                             &mut *state,
                             Action::CancelRemoteDelete,
-                            None,
                             None,
                             &[],
                             &[],
@@ -382,16 +385,10 @@ pub(super) async fn handle_event(
                             .filter_map(|row| row.listed())
                             .collect()
                     };
-                    let other_focused_row = if state.active == Pane::Left {
-                        right_visible.get(state.right.cursor).copied()
-                    } else {
-                        left_visible.get(state.left.cursor).copied()
-                    };
                     if let Some(effect) = execute_command_target(
                         &mut *state,
                         target,
                         focused_row,
-                        other_focused_row,
                         &active_entries,
                         &active_listed,
                         visible_count,
@@ -412,7 +409,7 @@ pub(super) async fn handle_event(
                         );
                         state.register_effect(EffectLane::GlobalProcess, id);
                     }
-                    schedule_both_pane_loads(pane_loader, &mut *state);
+                    refresh_idle_panes(pane_loader, &mut *state);
                     return Ok(InputDispatchOutcome {
                         flow: InputFlow::ContinueLoop,
                         entry_mutation: EntryMutation::None,
@@ -517,7 +514,10 @@ pub(super) async fn handle_event(
                                 let id = effect_dispatcher.dispatch(
                                     EffectLane::GlobalProcess,
                                     EffectScope::Global,
-                                    Effect::RunShellCapture { command },
+                                    Effect::RunShellCapture {
+                                        command,
+                                        cwd: state.active_pane().location.local_dir(),
+                                    },
                                 );
                                 state.register_effect(EffectLane::GlobalProcess, id);
                                 state.message = Some("Command started…".into());
@@ -606,7 +606,7 @@ pub(super) async fn handle_event(
                 });
             }
 
-            if ssh_hosts::handle_key(&mut *state, key) {
+            if ssh_hosts::handle_key(&mut *state, key, pane_loader) {
                 return Ok(InputDispatchOutcome {
                     flow: InputFlow::ContinueLoop,
                     entry_mutation: EntryMutation::None,
@@ -687,18 +687,12 @@ pub(super) async fn handle_event(
                     );
                     match action_availability(action.id(), &context) {
                         ActionAvailability::Available => {
-                            let other_focused_row = if state.active == Pane::Left {
-                                right_visible.get(state.right.cursor).copied()
-                            } else {
-                                left_visible.get(state.left.cursor).copied()
-                            };
                             let active_listed: Vec<&ListedEntry> =
                                 visible_rows.iter().filter_map(|row| row.listed()).collect();
                             dispatch_ui_action(
                                 &mut *state,
                                 action,
                                 visible_rows.get(cursor).copied(),
-                                other_focused_row,
                                 entries,
                                 &active_listed,
                                 entries.len(),
@@ -755,73 +749,54 @@ pub(super) async fn handle_event(
                         entry_mutation: EntryMutation::None,
                     });
                 }
-                browser_input::BrowserRoute::TreeFilterBackspace => {
-                    state.tree_filter.pop();
-                    return Ok(InputDispatchOutcome {
-                        flow: InputFlow::ContinueLoop,
-                        entry_mutation: EntryMutation::None,
-                    });
+                browser_input::BrowserRoute::SwitchPane => focus_next_section(state),
+                browser_input::BrowserRoute::MoveUp => move_cursor(state, -1, entries.len()),
+                browser_input::BrowserRoute::MoveDown => move_cursor(state, 1, entries.len()),
+                browser_input::BrowserRoute::PageUp => {
+                    move_cursor(state, -page_rows(state), entries.len())
                 }
-                browser_input::BrowserRoute::SwitchPane => {
-                    let pane = state.active_pane_mut();
-                    if pane.split {
-                        pane.split_active = !pane.split_active;
-                    } else {
-                        state.apply(Action::SwitchPane);
-                    }
+                browser_input::BrowserRoute::PageDown => {
+                    move_cursor(state, page_rows(state), entries.len())
                 }
-                browser_input::BrowserRoute::MoveUp => {
-                    let pane = state.active_pane_mut();
-                    if pane.split && pane.split_active {
-                        if pane.split_cursor > 0 {
-                            pane.split_cursor -= 1;
-                        }
-                    } else if cursor > 0 {
-                        pane.cursor -= 1;
-                    }
+                browser_input::BrowserRoute::MoveFirst => {
+                    move_cursor(state, i32::MIN, entries.len())
                 }
-                browser_input::BrowserRoute::MoveDown => {
-                    let pane = state.active_pane_mut();
-                    if pane.split && pane.split_active {
-                        if pane.split_cursor + 1 < entries.len() {
-                            pane.split_cursor += 1;
-                        }
-                    } else if cursor + 1 < entries.len() {
-                        pane.cursor += 1;
-                    }
+                browser_input::BrowserRoute::MoveLast => {
+                    move_cursor(state, i32::MAX, entries.len())
                 }
                 // Ctrl+Space: hash for files, du/df for dirs
                 browser_input::BrowserRoute::InspectFocusedEntry => {
-                    let pane = state.active_pane();
+                    let location = state.active_pane().location.clone();
                     if let Some(entry) = visible_rows
                         .get(cursor)
                         .and_then(VisiblePaneRow::listed_entry)
+                        && let Location::Local(dir) = &location
                     {
-                        match entry.kind {
-                            EntryKind::Directory => {
-                                if let Location::Local(dir) = &pane.location {
-                                    let p = dir.join(&entry.name);
-                                    state.viewer_content =
-                                        FileInfoService::directory_summary(&p).await;
-                                    state.viewer_scroll = 0;
-                                }
+                        let path = dir.join(&entry.name);
+                        let effect = if entry.kind == EntryKind::Directory {
+                            Effect::DirectorySummary { path }
+                        } else {
+                            Effect::FileHash {
+                                path,
+                                size_label: entry.size.map(format_size).unwrap_or_default(),
                             }
-                            _ => {
-                                if let Location::Local(dir) = &pane.location {
-                                    let p = dir.join(&entry.name);
-                                    let size = entry.size.map(format_size).unwrap_or_default();
-                                    state.viewer_content =
-                                        FileInfoService::file_hash_summary(&p, &size).await;
-                                    state.viewer_scroll = 0;
-                                }
-                            }
-                        }
+                        };
+                        let id = effect_dispatcher.dispatch(
+                            EffectLane::Preview,
+                            EffectScope::Location(location),
+                            effect,
+                        );
+                        state.register_effect(EffectLane::Preview, id);
+                        state.message = Some(format!("Calculating {}…", entry.name));
                     }
                 }
                 // Alt+/ : recursive file search
                 browser_input::BrowserRoute::BeginRecursiveSearch => {
                     if let Location::Local(dir) = &state.active_pane().location {
-                        state.cmd = format!("find {} -name ''", dir.display());
+                        state.cmd = format!(
+                            "find {} -name ''",
+                            quick_actions::shell_quote(&dir.to_string_lossy())
+                        );
                         state.cmd_input = true;
                     }
                 }
@@ -947,18 +922,12 @@ pub(super) async fn handle_event(
                 }
                 // Shift+F6: rename file under cursor (local-only)
                 browser_input::BrowserRoute::BeginRename => {
-                    let pane = state.active_pane();
                     if let Some(entry) = visible_rows
                         .get(cursor)
                         .and_then(VisiblePaneRow::listed)
                         .map(|listed| &listed.entry)
                     {
-                        if matches!(pane.location, Location::Local(_)) {
-                            state.cmd = format!("mv '{}' ", entry.name);
-                            state.cmd_input = true;
-                        } else {
-                            state.message = Some("Rename is currently local-only".into());
-                        }
+                        quick_actions::begin_rename(&mut *state, &entry.name);
                     }
                 }
                 // Ctrl+A: file attributes (permissions/owner)
@@ -1055,15 +1024,9 @@ pub(super) async fn handle_event(
                 browser_input::BrowserRoute::ToggleHistory => {
                     state.show_history = !state.show_history;
                 }
-                // Ctrl+O: drop to subshell, restore on exit
+                // Ctrl+O: drop to a shell, restore on exit
                 browser_input::BrowserRoute::OpenSubshell => {
-                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-                    let shell_result = terminal_session
-                        .suspend_while(|| DesktopService::run_interactive_shell(&shell))
-                        .await?;
-                    if let Err(error) = shell_result {
-                        state.message = Some(format!("Shell failed: {error}"));
-                    }
+                    open_shell(state, terminal_session, pane_loader).await?;
                 }
                 browser_input::BrowserRoute::BeginGoTo => {
                     state.filter.clear();
@@ -1160,7 +1123,10 @@ pub(super) async fn handle_event(
                 // Ctrl+S: save workspace
                 browser_input::BrowserRoute::SaveWorkspace => {
                     match crate::workspace::save_workspace(state) {
-                        Ok(()) => state.message = Some("Workspace saved".into()),
+                        Ok(()) => {
+                            state.message =
+                                Some("Workspace saved; reopen it with: arx --restore".into())
+                        }
                         Err(e) => state.message = Some(format!("Save failed: {e}")),
                     }
                 }
@@ -1176,8 +1142,13 @@ pub(super) async fn handle_event(
                 browser_input::BrowserRoute::CloseInfrastructure => {
                     state.close_overlay(OverlayKind::Infrastructure);
                 }
-                browser_input::BrowserRoute::TreeFilterChar(c) => {
-                    state.tree_filter.push(c);
+                route @ (browser_input::BrowserRoute::TreeFilterChar(_)
+                | browser_input::BrowserRoute::TreeFilterBackspace) => {
+                    if let browser_input::BrowserRoute::TreeFilterChar(c) = route {
+                        state.tree_filter.push(c);
+                    } else {
+                        state.tree_filter.pop();
+                    }
                     let location = state.active_pane().location.clone();
                     let id = effect_dispatcher.dispatch(
                         EffectLane::Tree,
@@ -1415,6 +1386,44 @@ fn set_section_cursor(state: &mut AppState, pane: Pane, section: SplitSection, v
     }
 }
 
+/// Tab order: a split pane's second view comes before the other pane.
+fn focus_next_section(state: &mut AppState) {
+    let pane = state.active_pane_mut();
+    if pane.split && !pane.split_active {
+        pane.split_active = true;
+    } else {
+        pane.split_active = false;
+        state.apply(Action::SwitchPane);
+        state.active_pane_mut().split_active = false;
+    }
+}
+
+/// Move the focused cursor by `delta` rows, stopping at both ends.
+fn move_cursor(state: &mut AppState, delta: i32, visible_len: usize) {
+    let pane = state.active;
+    let section = split_section_of(state, pane);
+    pane_wheel(state, pane, section, delta, visible_len);
+}
+
+/// Rows one page moves: the focused list's height, keeping one row in view.
+fn page_rows(state: &AppState) -> i32 {
+    let area = match state.active {
+        Pane::Left => state.left_area,
+        Pane::Right => state.right_area,
+    };
+    let pane = state.active_pane();
+    let height = area.map_or(0, |area| {
+        let rects =
+            split_layout::split_rects(area, pane.split, pane.split_orientation, pane.split_ratio);
+        match split_section_of(state, state.active) {
+            SplitSection::Secondary => rects.secondary.unwrap_or(rects.primary).height,
+            SplitSection::Primary => rects.primary.height,
+        }
+    });
+    // Two border rows plus the row that stays visible.
+    i32::from(height.saturating_sub(3).max(1))
+}
+
 fn pane_wheel(
     state: &mut AppState,
     pane: Pane,
@@ -1637,17 +1646,11 @@ async fn execute_context_action(
         .filter_map(|row| row.listed_entry())
         .collect();
     let active_listed: Vec<&ListedEntry> = visible.iter().filter_map(|row| row.listed()).collect();
-    let other_focused_row = if target_pane == Pane::Left {
-        right_visible.get(state.right.cursor).copied()
-    } else {
-        left_visible.get(state.left.cursor).copied()
-    };
 
     dispatch_ui_action(
         state,
         action,
         Some(focused_row),
-        other_focused_row,
         &active_entries,
         &active_listed,
         visible.len(),
@@ -1792,5 +1795,49 @@ mod tests {
                 "event_loop contains {forbidden}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn tab_visits_both_split_views_then_the_other_pane() {
+        let mut state = AppState::default();
+        state.left.split = true;
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            focus_next_section(&mut state);
+            visited.push((state.active, state.active_pane().split_active));
+        }
+        assert_eq!(
+            visited,
+            [
+                (Pane::Left, true),
+                (Pane::Right, false),
+                (Pane::Left, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn paging_follows_the_visible_height_and_stops_at_the_ends() {
+        let mut state = AppState {
+            left_area: Some(Rect::new(0, 0, 40, 13)),
+            ..AppState::default()
+        };
+        assert_eq!(page_rows(&state), 10);
+        let page = page_rows(&state);
+        move_cursor(&mut state, page, 15);
+        assert_eq!(state.left.cursor, 10);
+        move_cursor(&mut state, page, 15);
+        assert_eq!(state.left.cursor, 14);
+        move_cursor(&mut state, i32::MIN, 15);
+        assert_eq!(state.left.cursor, 0);
+        move_cursor(&mut state, i32::MAX, 15);
+        assert_eq!(state.left.cursor, 14);
+        move_cursor(&mut state, i32::MAX, 0);
+        assert_eq!(state.left.cursor, 0);
     }
 }

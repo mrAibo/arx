@@ -22,6 +22,12 @@ const SSH_FORM_LABELS: [&str; 7] = [
     "IdentitiesOnly (yes/no)",
 ];
 
+/// Finished test result, else the last action's status.
+fn status_text(state: &AppState) -> Option<String> {
+    let result = state.ssh_test_result.lock().ok().and_then(|g| g.clone());
+    result.or_else(|| state.ssh_host_status.clone())
+}
+
 fn render_ssh_host_form(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -29,15 +35,13 @@ fn render_ssh_host_form(
     state: &AppState,
 ) {
     use ratatui::layout::Constraint;
-    let popup_area = centered_rect(70, 80, area);
+    let popup_area = centered_rect(70, 70, area);
     frame.render_widget(Clear, popup_area);
 
     let mode = match form.mode {
         arx::app::SshHostFormMode::Add => "Add SSH Host",
         arx::app::SshHostFormMode::Edit => "Edit SSH Host",
     };
-    let title =
-        format!(" {mode} (S: save | C: cancel | T: test | Ctrl+K: generate key | Esc: close) ");
 
     let mut lines: Vec<Line> = Vec::with_capacity(SSH_FORM_LABELS.len() + 4);
     for (i, label) in SSH_FORM_LABELS.iter().enumerate() {
@@ -69,22 +73,17 @@ fn render_ssh_host_form(
         )));
     }
 
-    // ponytail: single if-let (edition 2021 has no let-chains); .cloned() lifts out of the guard.
-    let test_result = state
-        .ssh_test_result
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().cloned());
-    if let Some(r) = test_result {
+    if let Some(status) = status_text(state) {
         lines.push(Line::from(Span::styled(
-            format!("  Test: {r}"),
-            Style::default().fg(Color::Green),
+            format!("  {status}"),
+            Style::default().fg(Color::Yellow),
         )));
     }
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(title)
+        .title(format!(" {mode} "))
+        .title_bottom(" Enter: save  Tab/↑↓: field  Ctrl+T: test  Ctrl+K: new key  Esc: cancel ")
         .border_style(Style::default().fg(Color::Cyan));
     let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
     let _ = Constraint::Min(0);
@@ -130,9 +129,7 @@ fn save_ssh_form(state: &mut AppState) -> Result<String, String> {
     match form.mode {
         arx::app::SshHostFormMode::Add => {
             arx::remote::ssh_config_manager::add_managed_host(&host)?;
-            state.ssh_hosts = arx::remote::ssh_config_manager::list_managed_hosts()
-                .into_values()
-                .collect();
+            state.reload_ssh_hosts();
             Ok(format!("Added managed host {alias}"))
         }
         arx::app::SshHostFormMode::Edit => {
@@ -141,11 +138,15 @@ fn save_ssh_form(state: &mut AppState) -> Result<String, String> {
                 .clone()
                 .ok_or_else(|| "missing original alias".to_string())?;
             arx::remote::ssh_config_manager::update_managed_host(&original, &host)?;
-            state.ssh_hosts = arx::remote::ssh_config_manager::list_managed_hosts()
-                .into_values()
-                .collect();
+            state.reload_ssh_hosts();
             Ok(format!("Updated managed host {alias}"))
         }
+    }
+}
+
+fn clear_test_result(state: &mut AppState) {
+    if let Ok(mut result) = state.ssh_test_result.lock() {
+        *result = None;
     }
 }
 
@@ -156,9 +157,7 @@ fn spawn_ssh_test(state: &mut AppState, alias: String) {
         state.ssh_host_status = Some("Cannot test: alias is empty".into());
         return;
     }
-    if let Ok(mut g) = state.ssh_test_result.lock() {
-        *g = None;
-    }
+    clear_test_result(state);
     let slot = state.ssh_test_result.clone();
     let alias_for_spawn = alias.clone();
     tokio::task::spawn_blocking(move || {
@@ -209,10 +208,27 @@ fn render_ssh_hosts(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     let popup_area = centered_rect(70, 70, area);
     frame.render_widget(Clear, popup_area);
 
-    let title = " SSH Hosts (Esc: close, A: add, E: edit, D: delete, T: test, Ctrl+K: key, O: open, R: reload) ";
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" SSH Hosts managed by ARX ")
+        .title_bottom(" Enter: connect  a: add  e: edit  d: delete  t: test  Ctrl+K: key  o/O: open file  r: reload ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+    let [list_area, status_area] = ratatui::layout::Layout::vertical([
+        ratatui::layout::Constraint::Min(0),
+        ratatui::layout::Constraint::Length(1),
+    ])
+    .areas(inner);
+    if let Some(status) = status_text(state) {
+        frame.render_widget(
+            Paragraph::new(status).style(Style::default().fg(Color::Yellow)),
+            status_area,
+        );
+    }
     let items: Vec<ListItem> = if state.ssh_hosts.is_empty() {
         vec![ListItem::new(Line::from(
-            "  No managed hosts — press A to add one.",
+            "  No managed hosts yet - press a to add one. F9 lists all hosts.",
         ))]
     } else {
         state
@@ -247,134 +263,93 @@ fn render_ssh_hosts(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     let mut list_state = ListState::default();
     list_state.select(Some(state.ssh_host_cursor));
 
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .highlight_style(Style::default().fg(Color::Black).bg(Color::White));
-    frame.render_stateful_widget(list, popup_area, &mut list_state);
+    let list = List::new(items).highlight_style(Style::default().fg(Color::Black).bg(Color::White));
+    frame.render_stateful_widget(list, list_area, &mut list_state);
 }
 
 pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     render_ssh_hosts(frame, area, state);
 }
 
-#[allow(clippy::collapsible_if)]
-pub(super) fn handle_key(state: &mut AppState, key: KeyEvent) -> bool {
+/// Form editing: plain characters always go into the field, so every action
+/// needs Enter, Esc, a navigation key, or Ctrl.
+fn handle_form_key(state: &mut AppState, key: KeyEvent) {
+    let Some(form) = state.ssh_form.as_mut() else {
+        return;
+    };
+    if form.confirm_generate {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                form.confirm_generate = false;
+                match generate_and_attach(form) {
+                    Ok(path) => {
+                        form.fields[4] = path.display().to_string();
+                        form.fields[6] = "yes".into();
+                        form.error = None;
+                    }
+                    Err(error) => form.error = Some(error),
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                form.confirm_generate = false;
+            }
+            _ => {}
+        }
+        return;
+    }
+    let last = form.fields.len() - 1;
+    match key.code {
+        KeyCode::Esc => state.ssh_form = None,
+        KeyCode::Enter => match save_ssh_form(state) {
+            Ok(message) => {
+                clear_test_result(state);
+                state.ssh_host_status = Some(message);
+                state.ssh_form = None;
+            }
+            Err(error) => {
+                if let Some(form) = state.ssh_form.as_mut() {
+                    form.error = Some(error);
+                }
+            }
+        },
+        KeyCode::Tab => form.focus = (form.focus + 1) % (last + 1),
+        KeyCode::BackTab => form.focus = form.focus.checked_sub(1).unwrap_or(last),
+        KeyCode::Down => form.focus = (form.focus + 1).min(last),
+        KeyCode::Up => form.focus = form.focus.saturating_sub(1),
+        KeyCode::Backspace => {
+            form.fields[form.focus].pop();
+        }
+        KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            // ssh reads the saved config, so an unsaved host cannot be tested.
+            match form.original_alias.clone() {
+                Some(alias) => {
+                    form.error = None;
+                    spawn_ssh_test(state, alias);
+                }
+                None => form.error = Some("save the host first, then test it".into()),
+            }
+        }
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            form.confirm_generate = true;
+        }
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            form.fields[form.focus].push(c);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_key(state: &mut AppState, key: KeyEvent, pane_loader: &PaneLoader) -> bool {
     if !state.show_ssh_hosts {
         return false;
     }
     // When a form is open, route to form editing.
     if state.ssh_form.is_some() {
-        match key.code {
-            KeyCode::Esc => {
-                if let Some(form) = state.ssh_form.as_mut() {
-                    if form.confirm_generate {
-                        form.confirm_generate = false;
-                    } else {
-                        state.ssh_form = None;
-                    }
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if let Some(form) = state.ssh_form.as_mut() {
-                    form.focus = form.focus.saturating_sub(1);
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j')
-                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                if let Some(form) = state.ssh_form.as_mut() {
-                    if form.focus < form.fields.len() - 1 {
-                        form.focus += 1;
-                    }
-                }
-            }
-            KeyCode::Char('s') | KeyCode::Enter => match save_ssh_form(state) {
-                Ok(msg) => {
-                    state.ssh_host_status = Some(msg);
-                    state.ssh_form = None;
-                }
-                Err(e) => {
-                    if let Some(form) = state.ssh_form.as_mut() {
-                        form.error = Some(e);
-                    }
-                }
-            },
-            KeyCode::Char('c') => {
-                state.ssh_form = None;
-            }
-            KeyCode::Char('t') => {
-                let alias = state
-                    .ssh_form
-                    .as_ref()
-                    .map(|f| f.fields[0].trim().to_string())
-                    .unwrap_or_default();
-                spawn_ssh_test(state, alias);
-            }
-            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if let Some(form) = state.ssh_form.as_mut() {
-                    form.confirm_generate = true;
-                }
-            }
-            KeyCode::Char('y') => {
-                let generated = {
-                    let form = state.ssh_form.as_mut().unwrap();
-                    if !form.confirm_generate {
-                        None
-                    } else {
-                        match generate_and_attach(form) {
-                            Ok(p) => Some(p),
-                            Err(e) => {
-                                form.error = Some(e);
-                                form.confirm_generate = false;
-                                None
-                            }
-                        }
-                    }
-                };
-                if let Some(path) = generated {
-                    if let Some(form) = state.ssh_form.as_mut() {
-                        form.fields[4] = path.display().to_string();
-                        form.fields[6] = "yes".into();
-                        form.confirm_generate = false;
-                        form.error = None;
-                    }
-                }
-            }
-            KeyCode::Char('n') => {
-                if let Some(form) = state.ssh_form.as_mut() {
-                    form.confirm_generate = false;
-                }
-            }
-            KeyCode::Tab => {
-                if let Some(form) = state.ssh_form.as_mut() {
-                    let next = (form.focus + 1) % form.fields.len();
-                    form.focus = next;
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(form) = state.ssh_form.as_mut() {
-                    form.fields[form.focus].pop();
-                }
-            }
-            KeyCode::Char(c)
-                if !c.is_control()
-                    && state
-                        .ssh_form
-                        .as_ref()
-                        .map(|f| !f.confirm_generate)
-                        .unwrap_or(false) =>
-            {
-                if let Some(form) = state.ssh_form.as_mut() {
-                    form.fields[form.focus].push(c);
-                }
-            }
-            _ => {}
-        }
+        handle_form_key(state, key);
         return true;
     }
 
@@ -386,8 +361,16 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent) -> bool {
     if arx::app::handle_ssh_host_keypress(state, key) {
         return true;
     }
+    // The next action's status replaces an old test result.
+    clear_test_result(state);
 
     match key.code {
+        KeyCode::Enter => {
+            if let Some(host) = state.ssh_hosts.get(state.ssh_host_cursor) {
+                let alias = host.alias.clone();
+                hosts::connect(state, pane_loader, alias, "/".into());
+            }
+        }
         KeyCode::Esc => {
             state.show_ssh_hosts = false;
         }
@@ -417,20 +400,13 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent) -> bool {
                     Ok(_) => state.ssh_host_status = Some(format!("Deleted {}", h.alias)),
                     Err(e) => state.ssh_host_status = Some(format!("Delete failed: {e}")),
                 }
-                state.ssh_hosts = arx::remote::ssh_config_manager::list_managed_hosts()
-                    .into_values()
-                    .collect();
+                state.reload_ssh_hosts();
             }
         }
         KeyCode::Char('t') => {
             if let Some(h) = state.ssh_hosts.get(state.ssh_host_cursor).cloned() {
                 spawn_ssh_test(state, h.alias);
             }
-        }
-        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            // handle_ssh_host_keypress already ran above and
-            // returned false (no pending), so this sets pending.
-            arx::app::handle_ssh_host_keypress(state, key);
         }
         KeyCode::Char('o') => {
             let path = arx::remote::ssh_config_manager::user_ssh_config_path();
@@ -441,9 +417,7 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent) -> bool {
             open_ssh_config_file(state, &path);
         }
         KeyCode::Char('r') => {
-            state.ssh_hosts = arx::remote::ssh_config_manager::list_managed_hosts()
-                .into_values()
-                .collect();
+            state.reload_ssh_hosts();
             state.ssh_host_status = Some("Reloaded".into());
         }
         _ => {}
@@ -461,11 +435,15 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn loader() -> PaneLoader {
+        PaneLoader::channel(arx::vfs::ProviderRegistry::new()).0
+    }
+
     #[test]
     fn handle_key_inactive_returns_false() {
         let mut state = AppState::default();
         state.show_ssh_hosts = false;
-        let handled = handle_key(&mut state, key(KeyCode::Char('a')));
+        let handled = handle_key(&mut state, key(KeyCode::Char('a')), &loader());
         assert!(!handled);
         assert!(state.ssh_form.is_none());
     }
@@ -474,7 +452,7 @@ mod tests {
     fn handle_key_esc_closes_list_overlay() {
         let mut state = AppState::default();
         state.show_ssh_hosts = true;
-        let handled = handle_key(&mut state, key(KeyCode::Esc));
+        let handled = handle_key(&mut state, key(KeyCode::Esc), &loader());
         assert!(handled);
         assert!(!state.show_ssh_hosts);
     }
@@ -504,9 +482,9 @@ mod tests {
             },
         ];
         state.ssh_host_cursor = 0;
-        handle_key(&mut state, key(KeyCode::Up));
+        handle_key(&mut state, key(KeyCode::Up), &loader());
         assert_eq!(state.ssh_host_cursor, 0);
-        handle_key(&mut state, key(KeyCode::Down));
+        handle_key(&mut state, key(KeyCode::Down), &loader());
         assert_eq!(state.ssh_host_cursor, 1);
     }
 
@@ -514,8 +492,40 @@ mod tests {
     fn handle_key_a_opens_ssh_form() {
         let mut state = AppState::default();
         state.show_ssh_hosts = true;
-        let handled = handle_key(&mut state, key(KeyCode::Char('a')));
+        let handled = handle_key(&mut state, key(KeyCode::Char('a')), &loader());
         assert!(handled);
         assert!(state.ssh_form.is_some());
+    }
+
+    #[test]
+    fn form_accepts_every_letter() {
+        let mut state = AppState::default();
+        state.show_ssh_hosts = true;
+        state.ssh_form = Some(arx::app::SshHostForm::new_add());
+        for c in "jacksontys".chars() {
+            handle_key(&mut state, key(KeyCode::Char(c)), &loader());
+        }
+        handle_key(&mut state, key(KeyCode::Tab), &loader());
+        handle_key(&mut state, key(KeyCode::Char('s')), &loader());
+        let form = state.ssh_form.as_ref().expect("form stays open");
+        assert_eq!(form.fields[0], "jacksontys");
+        assert_eq!(form.fields[1], "s");
+        assert_eq!(form.error, None);
+    }
+
+    #[test]
+    fn form_key_generation_needs_an_explicit_answer() {
+        let mut state = AppState::default();
+        state.show_ssh_hosts = true;
+        state.ssh_form = Some(arx::app::SshHostForm::new_add());
+        let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        handle_key(&mut state, ctrl_k, &loader());
+        assert!(state.ssh_form.as_ref().unwrap().confirm_generate);
+        handle_key(&mut state, key(KeyCode::Char('x')), &loader());
+        assert!(state.ssh_form.as_ref().unwrap().confirm_generate);
+        handle_key(&mut state, key(KeyCode::Char('n')), &loader());
+        let form = state.ssh_form.as_ref().unwrap();
+        assert!(!form.confirm_generate);
+        assert_eq!(form.fields[0], "");
     }
 }

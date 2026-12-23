@@ -3,24 +3,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// ISO 8601 timestamp for trash .trashinfo files.
-fn chrono_now() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    // ponytail: approximate date; good enough for trash timestamps
-    let days_since_epoch = secs / 86400;
-    let year = 1970 + (days_since_epoch / 365) as u32;
-    let day_of_year = (days_since_epoch % 365) as u32;
-    let month = ((day_of_year * 12) / 365).min(11) + 1;
-    let day = day_of_year.saturating_sub((month.saturating_sub(1)) * 365 / 12) + 1;
-    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}")
-}
-
 /// Local filesystem backend.
 pub struct LocalFs;
 
@@ -81,221 +63,81 @@ impl LocalFs {
     }
 
     /// Copy named files/dirs from `src_dir` to `dst_dir`. Returns count of successful copies.
-    /// ponytail: atomic overwrite with mandatory backup + rollback on failure.
+    ///
+    /// The copy is staged next to the destination first, so a failed copy never
+    /// touches an existing file. An overwritten entry is kept as `*.arx-bak`.
     pub fn copy_files(src_dir: &Path, dst_dir: &Path, names: &[String]) -> io::Result<usize> {
-        let mut count = 0;
         for name in names {
-            let src = src_dir.join(name);
+            // A selected symlink is copied as the file/dir it points to.
+            let src = fs::canonicalize(src_dir.join(name))?;
             let dst = dst_dir.join(name);
-
-            if dst.exists() {
-                let bak = dst.with_extension(format!(
-                    "{}.arx-bak",
-                    dst.extension()
-                        .map(|e| e.to_string_lossy().to_string())
-                        .unwrap_or_default()
+            if fs::canonicalize(&dst).is_ok_and(|dst| dst == src) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("source and destination are the same: {}", dst.display()),
                 ));
-                if bak.exists() {
-                    let _ = fs::remove_file(&bak);
-                }
-                fs::rename(&dst, &bak).map_err(|e| {
-                    io::Error::other(format!("backup failed: {dst:?} → {bak:?}: {e}"))
-                })?;
-                // Rollback on failure
-                if let Err(e) = (|| -> io::Result<()> {
-                    if src.is_dir() {
-                        copy_dir_recursive(&src, &dst)?;
-                    } else {
-                        fs::copy(&src, &dst)?;
-                    }
-                    Ok(())
-                })() {
-                    // Restore backup
-                    if bak.exists() && !dst.exists() {
-                        let _ = fs::rename(&bak, &dst);
-                    }
-                    return Err(e);
-                }
-            } else if src.is_dir() {
-                copy_dir_recursive(&src, &dst)?;
-            } else {
-                fs::copy(&src, &dst)?;
             }
-            count += 1;
+            let (_stage, staged) = stage_copy(&src, dst_dir)?;
+            if !entry_exists(&dst)? {
+                fs::rename(&staged, &dst)?;
+                continue;
+            }
+            let bak = dst.with_extension(format!(
+                "{}.arx-bak",
+                dst.extension()
+                    .map(|e| e.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ));
+            fs::rename(&dst, &bak)
+                .map_err(|e| io::Error::other(format!("backup failed: {dst:?} → {bak:?}: {e}")))?;
+            if let Err(error) = fs::rename(&staged, &dst) {
+                return Err(match fs::rename(&bak, &dst) {
+                    Ok(()) => error,
+                    Err(_) => io::Error::other(format!("{error}; old version kept as {bak:?}")),
+                });
+            }
         }
-        Ok(count)
+        Ok(names.len())
     }
 
-    /// Move (rename) named files/dirs with EXDEV fallback (cross-device copy+delete).
-    pub fn move_files(src_dir: &Path, dst_dir: &Path, names: &[String]) -> io::Result<usize> {
-        let mut count = 0;
+    /// Fail if any of `names` is already present in `dst_dir`.
+    pub fn ensure_absent(dst_dir: &Path, names: &[String]) -> io::Result<()> {
+        // shortcut: check-then-rename leaves a tiny window against other
+        // processes; use renameat2(RENAME_NOREPLACE) if that ever matters.
         for name in names {
-            let src = src_dir.join(name);
-            let dst = dst_dir.join(name);
-            fs::rename(&src, &dst).or_else(|e| {
-                // EXDEV: cross-device — copy + delete original
-                if e.raw_os_error() == Some(18) {
-                    if src.is_dir() {
-                        copy_dir_recursive(&src, &dst)?;
-                        fs::remove_dir_all(&src)?;
-                    } else {
-                        fs::copy(&src, &dst)?;
-                        fs::remove_file(&src)?;
-                    }
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })?;
-            count += 1;
+            if entry_exists(&dst_dir.join(name))? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("'{name}' already exists in {}", dst_dir.display()),
+                ));
+            }
         }
-        Ok(count)
+        Ok(())
+    }
+
+    /// Rename one entry inside `dir`. Never replaces an existing entry.
+    pub fn rename_entry(dir: &Path, name: &str, new_name: &str) -> io::Result<()> {
+        Self::ensure_absent(dir, &[new_name.to_string()])?;
+        fs::rename(dir.join(name), dir.join(new_name))
+    }
+
+    /// Move named files/dirs (copy+delete across devices). Never replaces an
+    /// existing entry: any conflict fails before the first item is moved.
+    pub fn move_files(src_dir: &Path, dst_dir: &Path, names: &[String]) -> io::Result<usize> {
+        Self::ensure_absent(dst_dir, names)?;
+        for name in names {
+            move_entry(&src_dir.join(name), &dst_dir.join(name))?;
+        }
+        Ok(names.len())
     }
 
     /// Move files to trash (~/.local/share/Trash) instead of permanent delete.
-    /// Creates .trashinfo files per Freedesktop spec for restore support.
+    /// Creates .trashinfo files per the Freedesktop spec so any desktop can restore them.
     pub fn delete_files(dir: &Path, names: &[String]) -> io::Result<usize> {
         let base = dirs::data_dir()
             .map(|d| d.join("Trash"))
             .unwrap_or_else(|| PathBuf::from("/tmp/arx-trash"));
-        let trash_files = base.join("files");
-        let trash_info = base.join("info");
-        std::fs::create_dir_all(&trash_files)?;
-        std::fs::create_dir_all(&trash_info)?;
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let deletion_date = chrono_now();
-
-        let mut count = 0;
-        for name in names {
-            let from = dir.join(name);
-            if !from.exists() {
-                continue;
-            }
-            let basename = from
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| name.clone());
-            let mut to = trash_files.join(&basename);
-            let mut info_file = trash_info.join(format!("{basename}.trashinfo"));
-
-            // ponytail: unique names if collision in trash
-            if to.exists() {
-                let stem = from
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| name.clone());
-                let ext = from
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let unique = format!(
-                    "{stem}.{now}{}",
-                    if ext.is_empty() {
-                        String::new()
-                    } else {
-                        format!(".{ext}")
-                    }
-                );
-                to = trash_files.join(&unique);
-                info_file = trash_info.join(format!("{unique}.trashinfo"));
-            }
-
-            // Write .trashinfo
-            let original = std::fs::canonicalize(&from).unwrap_or_else(|_| from.clone());
-            let info = format!(
-                "[Trash Info]\nPath={}\nDeletionDate={}\n",
-                original.display(),
-                deletion_date
-            );
-            let _ = std::fs::write(&info_file, info);
-
-            // Move to trash
-            std::fs::rename(&from, &to).or_else(|e| {
-                if e.raw_os_error() == Some(18) {
-                    if from.is_dir() {
-                        copy_dir_recursive(&from, &to)?;
-                        std::fs::remove_dir_all(&from)?;
-                    } else {
-                        std::fs::copy(&from, &to)?;
-                        std::fs::remove_file(&from)?;
-                    }
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })?;
-            count += 1;
-        }
-        Ok(count)
-    }
-
-    /// Restore all trashed files to their original locations.
-    /// Returns count of restored files.
-    pub fn restore_all() -> io::Result<usize> {
-        let base = dirs::data_dir()
-            .map(|d| d.join("Trash"))
-            .unwrap_or_else(|| PathBuf::from("/tmp/arx-trash"));
-        let trash_info = base.join("info");
-        let trash_files = base.join("files");
-        if !trash_info.exists() {
-            return Ok(0);
-        }
-
-        let mut count = 0;
-        for entry in std::fs::read_dir(&trash_info)? {
-            let entry = entry?;
-            if entry.path().extension() != Some(std::ffi::OsStr::new("trashinfo")) {
-                continue;
-            }
-            let content = match std::fs::read_to_string(entry.path()) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let mut original = None;
-            for line in content.lines() {
-                if let Some(path) = line.strip_prefix("Path=") {
-                    original = Some(PathBuf::from(path));
-                }
-            }
-            let Some(ref orig) = original else {
-                continue;
-            };
-            let basename = entry
-                .path()
-                .file_stem()
-                .unwrap()
-                .to_string_lossy()
-                .to_string();
-            let trashed = trash_files.join(&basename);
-            if !trashed.exists() {
-                continue;
-            }
-
-            if let Some(parent) = orig.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(&trashed, orig).or_else(|e| {
-                if e.raw_os_error() == Some(18) {
-                    if trashed.is_dir() {
-                        copy_dir_recursive(&trashed, orig)?;
-                        std::fs::remove_dir_all(&trashed)?;
-                    } else {
-                        std::fs::copy(&trashed, orig)?;
-                        std::fs::remove_file(&trashed)?;
-                    }
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })?;
-            let _ = std::fs::remove_file(entry.path());
-            count += 1;
-        }
-        Ok(count)
+        trash_into(&base, dir, names)
     }
 
     /// Read first N lines of a text file. Returns empty for binary/large files.
@@ -313,20 +155,132 @@ impl LocalFs {
     }
 }
 
-// ponytail: simple recursive copy; add rsync-based copy for remote operations later
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
-            fs::copy(&src_path, &dst_path)?;
+/// Whether a directory entry exists, without following symlinks.
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn trash_into(base: &Path, dir: &Path, names: &[String]) -> io::Result<usize> {
+    let trash_files = base.join("files");
+    let trash_info = base.join("info");
+    fs::create_dir_all(&trash_files)?;
+    fs::create_dir_all(&trash_info)?;
+    // Resolve the folder but not the entry itself: a trashed symlink must be
+    // restored as that symlink, not over the file it points to.
+    let dir = fs::canonicalize(dir)?;
+
+    for name in names {
+        let from = dir.join(name);
+        if !entry_exists(&from)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("'{name}' no longer exists"),
+            ));
+        }
+        let path = url::Url::from_file_path(&from)
+            .map_err(|()| io::Error::other(format!("cannot trash {}", from.display())))?;
+        let info = format!(
+            "[Trash Info]\nPath={}\nDeletionDate={}\n",
+            path.path(),
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
+        );
+        let (to, info_file) = reserve_trash_name(&trash_files, &trash_info, name, &info)?;
+        if let Err(error) = move_entry(&from, &to) {
+            // Keep the info file when a complete copy did reach the trash.
+            if !entry_exists(&to)? {
+                let _ = fs::remove_file(&info_file);
+            }
+            return Err(error);
         }
     }
-    Ok(())
+    Ok(names.len())
+}
+
+/// Claim a free trash name by exclusively creating its .trashinfo file.
+fn reserve_trash_name(
+    files: &Path,
+    info: &Path,
+    name: &str,
+    content: &str,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let mut candidate = name.to_string();
+    for n in 2.. {
+        let info_file = info.join(format!("{candidate}.trashinfo"));
+        if !entry_exists(&files.join(&candidate))? {
+            match fs::File::create_new(&info_file) {
+                Ok(mut file) => {
+                    io::Write::write_all(&mut file, content.as_bytes())?;
+                    return Ok((files.join(&candidate), info_file));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        candidate = format!("{name}.{n}");
+    }
+    unreachable!("unbounded range")
+}
+
+/// Rename, falling back to copy+delete across devices. `dst` must be free.
+fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Err(error) if error.raw_os_error() == Some(18) => {} // EXDEV
+        result => return result,
+    }
+    let parent = dst.parent().unwrap_or(Path::new("/"));
+    let (_stage, staged) = stage_copy(src, parent)?;
+    fs::rename(&staged, dst)?;
+    if fs::symlink_metadata(src)?.is_dir() {
+        fs::remove_dir_all(src)
+    } else {
+        fs::remove_file(src)
+    }
+}
+
+/// Copy `src` completely into a temporary folder inside `dst_dir`. The folder is
+/// removed on drop, so a failed or partial copy leaves nothing behind.
+fn stage_copy(src: &Path, dst_dir: &Path) -> io::Result<(tempfile::TempDir, PathBuf)> {
+    if fs::symlink_metadata(src)?.is_dir()
+        && fs::canonicalize(dst_dir)?.starts_with(fs::canonicalize(src)?)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot copy folder into itself: {}", src.display()),
+        ));
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".arx-copy-")
+        .tempdir_in(dst_dir)?;
+    let staged = stage.path().join("item");
+    copy_tree(src, &staged)?;
+    Ok((stage, staged))
+}
+
+/// Recursive copy that keeps symlinks as symlinks, so link loops cannot recurse.
+fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    let kind = fs::symlink_metadata(src)?.file_type();
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(src)?, dst)
+    } else if kind.is_dir() {
+        fs::create_dir(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if kind.is_file() {
+        fs::copy(src, dst).map(|_| ())
+    } else {
+        // Opening a FIFO or device would block or read forever.
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("cannot copy special file: {}", src.display()),
+        ))
+    }
 }
 
 // ── VfsProvider impl (Provider Registry) ──
@@ -347,6 +301,9 @@ impl VfsProvider for LocalProvider {
     }
     fn read_head(&self, path: &str, lines: usize) -> std::io::Result<Vec<String>> {
         LocalFs::read_head(std::path::Path::new(path), lines)
+    }
+    async fn mkdir(&self, path: &str) -> std::io::Result<()> {
+        tokio::fs::create_dir(path).await
     }
     fn copy_files(&self, src: &str, dst: &str, names: &[String]) -> std::io::Result<usize> {
         LocalFs::copy_files(std::path::Path::new(src), std::path::Path::new(dst), names)
@@ -416,5 +373,132 @@ mod tests {
         assert_eq!(n, 1);
         assert!(!src.path().join("m.txt").exists());
         assert!(dst.path().join("m.txt").exists());
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn move_never_replaces_and_moves_nothing_on_conflict() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::write(src.path().join("free.txt"), b"free").unwrap();
+        fs::write(src.path().join("a.txt"), b"SRC").unwrap();
+        fs::write(dst.path().join("a.txt"), b"PRECIOUS").unwrap();
+
+        let error = LocalFs::move_files(src.path(), dst.path(), &names(&["free.txt", "a.txt"]))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dst.path().join("a.txt")).unwrap(), b"PRECIOUS");
+        assert_eq!(fs::read(src.path().join("a.txt")).unwrap(), b"SRC");
+        assert!(src.path().join("free.txt").exists());
+    }
+
+    #[test]
+    fn rename_entry_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("it's.txt"), b"1").unwrap();
+        fs::write(dir.path().join("b.txt"), b"2").unwrap();
+        assert!(LocalFs::rename_entry(dir.path(), "it's.txt", "b.txt").is_err());
+        assert_eq!(fs::read(dir.path().join("b.txt")).unwrap(), b"2");
+        LocalFs::rename_entry(dir.path(), "it's.txt", "c d.txt").unwrap();
+        assert_eq!(fs::read(dir.path().join("c d.txt")).unwrap(), b"1");
+    }
+
+    #[test]
+    fn copy_folder_into_itself_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A");
+        fs::create_dir_all(a.join("deep")).unwrap();
+        for target in [a.clone(), a.join("deep")] {
+            LocalFs::copy_files(dir.path(), &target, &names(&["A"])).unwrap_err();
+        }
+        assert_eq!(fs::read_dir(&a).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(a.join("deep")).unwrap().count(), 0);
+        // A sibling that merely shares the name prefix is fine.
+        fs::create_dir(dir.path().join("AB")).unwrap();
+        LocalFs::copy_files(dir.path(), &dir.path().join("AB"), &names(&["A"])).unwrap();
+        assert!(dir.path().join("AB/A/deep").is_dir());
+    }
+
+    #[test]
+    fn copy_overwrite_keeps_backup() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::write(src.path().join("a.txt"), b"new").unwrap();
+        fs::write(dst.path().join("a.txt"), b"old").unwrap();
+        LocalFs::copy_files(src.path(), dst.path(), &names(&["a.txt"])).unwrap();
+        assert_eq!(fs::read(dst.path().join("a.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(dst.path().join("a.txt.arx-bak")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 2);
+
+        LocalFs::copy_files(dst.path(), dst.path(), &names(&["a.txt"])).unwrap_err();
+        assert_eq!(fs::read(dst.path().join("a.txt")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_copy_leaves_destination_untouched() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::create_dir(src.path().join("d")).unwrap();
+        fs::write(src.path().join("d/a"), b"new").unwrap();
+        // A socket cannot be copied, so the copy fails part-way.
+        let _socket = std::os::unix::net::UnixListener::bind(src.path().join("d/sock")).unwrap();
+        fs::create_dir(dst.path().join("d")).unwrap();
+        fs::write(dst.path().join("d/a"), b"old").unwrap();
+
+        LocalFs::copy_files(src.path(), dst.path(), &names(&["d"])).unwrap_err();
+        assert_eq!(fs::read(dst.path().join("d/a")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copy_keeps_nested_symlinks_even_when_dangling_or_looping() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::create_dir(src.path().join("d")).unwrap();
+        std::os::unix::fs::symlink("missing", src.path().join("d/dangling")).unwrap();
+        std::os::unix::fs::symlink("..", src.path().join("d/loop")).unwrap();
+        LocalFs::copy_files(src.path(), dst.path(), &names(&["d"])).unwrap();
+        assert_eq!(
+            fs::read_link(dst.path().join("d/loop")).unwrap(),
+            Path::new("..")
+        );
+        assert_eq!(
+            fs::read_link(dst.path().join("d/dangling")).unwrap(),
+            Path::new("missing")
+        );
+    }
+
+    #[test]
+    fn trash_handles_symlinks_collisions_and_escaping() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("target"), b"keep").unwrap();
+        std::os::unix::fs::symlink("target", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
+        trash_into(base.path(), &root, &names(&["link", "dangling"])).unwrap();
+        assert!(!entry_exists(&root.join("dangling")).unwrap());
+        assert_eq!(fs::read(root.join("target")).unwrap(), b"keep");
+        let info = fs::read_to_string(base.path().join("info/link.trashinfo")).unwrap();
+        assert!(info.contains(&format!("Path={}/link\n", root.display())));
+        let today = chrono::Local::now().format("%Y-%m").to_string();
+        assert!(info.contains(&format!("DeletionDate={today}")));
+
+        for body in ["1", "2", "3"] {
+            fs::write(root.join("a b%.txt"), body).unwrap();
+            trash_into(base.path(), &root, &names(&["a b%.txt"])).unwrap();
+        }
+        for (name, body) in [("a b%.txt", "1"), ("a b%.txt.2", "2"), ("a b%.txt.3", "3")] {
+            let trashed = base.path().join("files").join(name);
+            assert_eq!(fs::read_to_string(trashed).unwrap(), body);
+        }
+        let info = fs::read_to_string(base.path().join("info/a b%.txt.trashinfo")).unwrap();
+        assert!(info.contains("/a%20b%25.txt\n"), "{info}");
+
+        trash_into(base.path(), &root, &names(&["gone"])).unwrap_err();
+        assert!(!base.path().join("info/gone.trashinfo").exists());
     }
 }

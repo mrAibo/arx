@@ -11,7 +11,9 @@ use super::*;
 const HOSTS_CONFIG_PATH: &str = "~/.config/arx/hosts.toml";
 
 pub(super) fn empty_hosts_text() -> String {
-    format!("No hosts configured\n\nAdd hosts to:\n{HOSTS_CONFIG_PATH}\n\nEsc Close")
+    format!(
+        "No hosts configured\n\nF12 Add an SSH host\n\nHosts are read from ~/.ssh/config and\n{HOSTS_CONFIG_PATH}\n\nEsc Close"
+    )
 }
 
 pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -52,10 +54,34 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Hosts (F9: close, Enter: open) "),
+                .title(" Hosts (Enter: open, F12: add/edit, Esc: close) "),
         )
         .highlight_style(Style::default().fg(Color::Black).bg(Color::White));
     frame.render_stateful_widget(list, popup_area, &mut list_state);
+}
+
+/// Open `path` on an SSH host in the active pane.
+pub(super) fn connect(
+    state: &mut AppState,
+    pane_loader: &PaneLoader,
+    ssh_alias: String,
+    path: String,
+) {
+    let active = state.active;
+    state.close_all_overlays();
+    state.message = Some(format!("Connecting to {ssh_alias}…"));
+    schedule_pane_navigation(
+        pane_loader,
+        state,
+        active,
+        Location::Sftp {
+            host: ssh_alias,
+            path,
+        },
+        PaneLoadPurpose::Navigate {
+            remember_current: true,
+        },
+    );
 }
 
 pub(super) fn handle_key(state: &mut AppState, key: KeyEvent, pane_loader: &PaneLoader) -> bool {
@@ -63,9 +89,10 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent, pane_loader: &Pane
         return false;
     }
     match key.code {
-        KeyCode::Esc => {
+        KeyCode::Esc | KeyCode::F(9) => {
             state.show_hosts = false;
         }
+        KeyCode::F(12) => state.open_overlay(arx::app::OverlayKind::SshHosts),
         KeyCode::Up | KeyCode::Char('k') => {
             state.host_cursor = state.host_cursor.saturating_sub(1);
         }
@@ -78,23 +105,8 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent, pane_loader: &Pane
         KeyCode::Enter => {
             let host = state.hosts.get(state.host_cursor).cloned();
             if let Some(host) = host {
-                let default_path = host.default_path.as_deref().unwrap_or("/");
-                let target = Location::Sftp {
-                    host: host.id.clone(),
-                    path: default_path.into(),
-                };
-                let active = state.active;
-                state.close_all_overlays();
-                schedule_pane_navigation(
-                    pane_loader,
-                    state,
-                    active,
-                    target,
-                    PaneLoadPurpose::Navigate {
-                        remember_current: true,
-                    },
-                );
-                state.message = Some(format!("Connecting to {}…", host.name));
+                let path = host.default_path.unwrap_or_else(|| "/".into());
+                connect(state, pane_loader, host.ssh_alias, path);
             }
         }
         _ => {}
@@ -161,6 +173,27 @@ mod tests {
         assert_eq!(state.host_cursor, 1);
         handle_key(&mut state, key(KeyCode::Down), &loader());
         assert_eq!(state.host_cursor, 1);
+    }
+
+    #[tokio::test]
+    async fn enter_connects_by_ssh_alias_and_survives_a_refresh() {
+        let mut state = AppState::default();
+        state.show_hosts = true;
+        let mut example = host("Example", "internal-id");
+        example.ssh_alias = "-Prod".into(); // rejected before any process starts
+        state.hosts = vec![example];
+        let loader = loader();
+        handle_key(&mut state, key(KeyCode::Enter), &loader);
+        refresh_idle_panes(&loader, &mut state);
+        assert!(!state.show_hosts);
+        let (target, _) = &state.pending_pane_targets[&state.active];
+        assert_eq!(
+            *target,
+            Location::Sftp {
+                host: "-Prod".into(),
+                path: "/".into()
+            }
+        );
     }
 
     #[test]

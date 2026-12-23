@@ -51,13 +51,13 @@ pub(super) fn handle_key(
                 return KeyOutcome::Execute(item.target);
             }
         }
-        KeyCode::Up | KeyCode::Char('k') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Up => {
             let current = state.overlay_list_state.selected().unwrap_or(0);
             state
                 .overlay_list_state
                 .select(Some(current.saturating_sub(1)));
         }
-        KeyCode::Down | KeyCode::Char('j') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Down => {
             let current = state.overlay_list_state.selected().unwrap_or(0);
             let max = state.command_matches.len().saturating_sub(1);
             state
@@ -160,6 +160,15 @@ mod tests {
             score: 0,
             availability,
         }
+    }
+
+    #[test]
+    fn every_letter_is_typed_into_the_search() {
+        let mut state = active_state(Vec::new());
+        for c in "jk".chars() {
+            handle_key(&mut state, key(KeyCode::Char(c)), None, false);
+        }
+        assert_eq!(state.filter, "jk");
     }
 
     fn active_state(items: Vec<CommandItem>) -> AppState {

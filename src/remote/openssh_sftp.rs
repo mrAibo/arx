@@ -1,12 +1,13 @@
 use std::io;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use russh_sftp::client::SftpSession;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 /// SFTP connection whose SSH transport is the user's system OpenSSH client.
@@ -38,7 +39,7 @@ impl OpenSshSftpConnection {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
 
@@ -51,10 +52,35 @@ impl OpenSshSftpConnection {
             .take()
             .ok_or_else(|| io::Error::other("OpenSSH SFTP stdout unavailable"))?;
 
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("OpenSSH SFTP stderr unavailable"))?;
+        // Keep draining for the whole connection: a full pipe would block ssh.
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut drain = tokio::spawn(drain_stderr(stderr, captured.clone()));
+
         let stream = SshSubsystemStream { stdin, stdout };
-        let session = SftpSession::new(stream)
-            .await
-            .map_err(|error| io::Error::other(format!("SFTP handshake failed: {error}")))?;
+        // russh-sftp does not notice EOF, so watch ssh itself: a refused login or
+        // host key must be reported at once instead of as a handshake timeout.
+        let handshake = tokio::select! {
+            session = SftpSession::new(stream) => session.map_err(|error| error.to_string()),
+            _ = child.wait() => Err("ssh exited".to_string()),
+        };
+        let session = match handshake {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = child.kill().await;
+                // A ControlPersist master may keep stderr open; do not wait for it.
+                let _ = timeout(Duration::from_millis(500), &mut drain).await;
+                drain.abort();
+                let stderr = captured
+                    .lock()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
+                return Err(io::Error::other(connect_failure(alias, &stderr, &error)));
+            }
+        };
         session.set_timeout(30);
 
         Ok(Self {
@@ -160,6 +186,47 @@ impl OpenSshSftpConnection {
     }
 }
 
+const STDERR_LIMIT: usize = 8 * 1024;
+
+/// Read stderr to EOF, keeping only the first bytes.
+pub(crate) async fn drain_stderr(mut stderr: ChildStderr, captured: Arc<Mutex<Vec<u8>>>) {
+    let mut buffer = [0u8; 1024];
+    while let Ok(read) = stderr.read(&mut buffer).await {
+        if read == 0 {
+            break;
+        }
+        if let Ok(mut captured) = captured.lock() {
+            let room = STDERR_LIMIT.saturating_sub(captured.len());
+            captured.extend_from_slice(&buffer[..read.min(room)]);
+        }
+    }
+}
+
+/// Turn ssh's stderr into one line that says what to do next.
+pub(crate) fn connect_failure(alias: &str, stderr: &str, fallback: &str) -> String {
+    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+        return format!(
+            "host key CHANGED - reinstalled server or attack; check it, then: ssh-keygen -R {alias}"
+        );
+    }
+    if stderr.contains("Host key verification failed") {
+        return format!("unknown host key; run once in a terminal and confirm: ssh {alias}");
+    }
+    let reason: String = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(fallback)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if reason.contains("Permission denied") {
+        return format!("login needs an SSH key or ssh-agent; {reason}");
+    }
+    format!("SSH: {}", reason.trim_start_matches("ssh: "))
+}
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
@@ -211,6 +278,23 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn connect_failure_names_the_reason_and_next_step() {
+        let unknown = "No ED25519 host key is known for h and you have requested strict checking.\r\nHost key verification failed.\r\n";
+        assert!(connect_failure("Prod", unknown, "x").contains("ssh Prod"));
+        let changed =
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.";
+        assert!(connect_failure("Prod", changed, "x").contains("CHANGED"));
+        let denied = connect_failure("p", "u@h: Permission denied (publickey).\r\n", "x");
+        assert!(denied.starts_with("login needs an SSH key"), "{denied}");
+        let dns = "ssh: Could not resolve hostname \u{1b}nope: Name or service not known\n\n";
+        assert_eq!(
+            connect_failure("p", dns, "x"),
+            "SSH: Could not resolve hostname nope: Name or service not known"
+        );
+        assert_eq!(connect_failure("p", "", "Timeout"), "SSH: Timeout");
     }
 
     #[test]

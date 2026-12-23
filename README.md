@@ -32,7 +32,7 @@ When ARX runs inside SSH, the established session environment is authoritative. 
 
 ## Install v0.25.1
 
-Published binaries and packages live under **GitHub Releases**. The tracked `bin/arx` mirrors the validated Linux x86_64 release binary for repository-local use.
+Published binaries and packages live under **GitHub Releases**.
 
 Download your preferred artifact and `SHA256SUMS` from the [v0.25.1 release](https://github.com/mrAibo/arx/releases/tag/v0.25.1).
 
@@ -104,7 +104,7 @@ arx
 | Filesystems | Read-only Linux `df++`-style capacity/inode view; S3 never receives fake `df` semantics |
 | Effective keymap | Conflict-safe user overrides + `arx --print-keymap` |
 | Quick Actions | Typed local SHA-256, Touch, Compress to tar.gz; existing mkdir/chmod/symlink surface retained |
-| Embedded terminal | Built-in terminal plus hardened tmux / GNU Screen lifecycle |
+| Shell | Full-screen shell in the active pane's directory; tmux / GNU Screen lifecycle |
 | S3 | AWS S3 + MinIO physically accepted; v0.25.0 retains the exact Object & Bucket/Prefix Inspector shipped in v0.23.0; Moto emulated; R2/Wasabi best-effort/unverified |
 | WebDAV | Apache mod_dav + Nextcloud 34.0.2 + ownCloud 11.0.0 physically accepted; v0.25.0 adds recursive WebDAV→WebDAV Copy, multi-root recursive Delete, and verified WebDAV→WebDAV Move |
 | Packages | tar.gz + `.deb` + `.rpm` + one `SHA256SUMS`, all published from one validated ELF |
@@ -116,7 +116,7 @@ arx
 |---|---|
 | **F3** | View — Local full preview; bounded SFTP/S3/WebDAV preview; bounded archive-member preview |
 | **F4** | Edit — Local editor; SFTP conflict-safe text edit; Archive/S3/WebDAV disabled |
-| **F5** | Copy/extract — Local↔Local, Local↔SFTP, Local↔S3 single object, Local↔WebDAV file/tree copy; one focused regular archive member extracts safely to Local; WebDAV↔Local supports multiple selected sibling roots; WebDAV→WebDAV supports one exact recursive collection copied to one new same-target/cross-target root |
+| **F5** | Copy/extract — Local↔Local, Local↔SFTP, Local→S3 selected files, S3→Local single object, Local↔WebDAV file/tree copy; one focused regular archive member extracts safely to Local; WebDAV↔Local supports multiple selected sibling roots; WebDAV→WebDAV supports one exact recursive collection copied to one new same-target/cross-target root |
 | **F6** | Move — Local↔Local product path; S3 disabled; WebDAV→WebDAV supports one exact collection through verified copy → revalidate → frozen-source delete, same-target or cross-target |
 | **F7** | Create directory — Local/SFTP, S3 prefix marker, WebDAV MKCOL |
 | **F8** | Delete — Local trash; confirmed SFTP delete; exact S3 object / proven-empty marker delete; WebDAV supports safe bounded recursive delete for one or more exact selected collection roots |
@@ -194,21 +194,24 @@ Multiple selected current sibling roots can be copied as one queued job in both 
 | Key | Action |
 |---|---|
 | j / ↓ / k / ↑ | Move cursor |
+| PageUp / PageDown / Home / End | Move by page / to the first or last entry |
 | Enter | Enter directory / archive / content diff |
 | Backspace | Parent / exit archive |
-| Tab | Switch active pane |
+| Tab | Next pane; in a split pane, its second view first |
 | Ctrl+G | Go to path |
 | Ctrl+H | Toggle hidden files |
-| Alt+Down / Alt+Up | Directory history |
+| Alt+Down | Back in directory history |
 | Space | Toggle selection |
+| + | Select by pattern, e.g. `*.txt` (upper/lower case is ignored) |
 | Shift+Left-click | Inclusive real-row range selection |
 | Right-click | Provider-aware typed context menu |
 | Ctrl+P | Command Center |
 | Ctrl+J | Jobs |
 | Ctrl+Y | Transfer Center |
+| Ctrl+S | Save both pane locations; reopen them with `arx --restore` |
 | Alt+U | Storage Inspector — Local usage or S3 object/bucket/prefix inspection |
 | Alt+D | Filesystems |
-| Ctrl+X T | Embedded Terminal |
+| Ctrl+X T, Ctrl+O | Shell in the active pane's directory; `exit` returns to ARX |
 | ? | Help |
 
 The runtime keymap is authoritative. Inspect the effective bindings with:
@@ -260,6 +263,8 @@ default_path = "/home/aibo"
 ```
 
 Hosts use the user's OpenSSH configuration, including aliases, ProxyJump, IdentityFile, custom ports, host-key policy, and agent behavior.
+
+**F9** lists these entries together with every alias from `~/.ssh/config`; the file is only needed for a friendly name or a start folder. An entry connects by `ssh_alias` (default: `id`). If OpenSSH does not know that name and no `ssh_alias` is set, ARX connects to `user@hostname` on port 22; for another port, add the host to `~/.ssh/config` or with **F12**.
 
 ### `~/.config/arx/arx.menu`
 

@@ -26,7 +26,6 @@ pub mod storage_inspector_job;
 pub mod storage_inspector_snapshot;
 #[cfg(target_os = "linux")]
 pub mod storage_inspector_ui;
-pub mod terminal;
 pub mod transfer;
 pub mod transfer_center_ui;
 pub mod transfer_queue;

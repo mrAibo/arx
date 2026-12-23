@@ -126,6 +126,24 @@ mod tests {
     }
 
     #[test]
+    fn include_moves_above_host_blocks_and_keeps_user_lines() {
+        with_temp_ssh(|| {
+            let cfg = crate::remote::ssh_config_manager::user_ssh_config_path();
+            let include = format!("Include {}", managed_config_path().display());
+            // The state left behind by versions that appended the line.
+            let user = "# mine\nHost nas\n    HostName 10.0.0.9\n";
+            std::fs::write(&cfg, format!("{user}{include}\n")).unwrap();
+            assert!(!crate::remote::ssh_config_manager::is_arx_include_installed());
+            ensure_arx_include().unwrap();
+            assert!(crate::remote::ssh_config_manager::is_arx_include_installed());
+            assert_eq!(
+                std::fs::read_to_string(&cfg).unwrap(),
+                format!("{include}\n{user}")
+            );
+        });
+    }
+
+    #[test]
     fn managed_file_stores_path_only_not_key_contents() {
         with_temp_ssh(|| {
             add_managed_host(&sample_host("nas")).unwrap();

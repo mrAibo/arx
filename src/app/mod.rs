@@ -15,7 +15,6 @@ use crate::effect_dispatcher::{EffectId, EffectLane, EffectScope};
 use crate::jobs::Job;
 use crate::remote::Host;
 use crate::services::{PaneListingContinuation, PaneLoadId, PaneLoadPurpose, PanePageRequestId};
-use crate::terminal::TermPane;
 use crate::vfs::{Location, ProviderRegistry};
 use crate::vfs::{RemoteDeletePlan, RemoteEditSession};
 
@@ -174,6 +173,9 @@ pub struct PaneState {
     pub split_ratio: u16,
     pub split_cursor: usize,
     pub split_active: bool,
+    /// First visible row of each subview, recorded after every render.
+    pub list_offset: usize,
+    pub split_list_offset: usize,
 }
 
 impl PaneState {
@@ -291,6 +293,8 @@ fn whoami_user() -> String {
 #[derive(Debug)]
 pub struct AppState {
     pub should_quit: bool,
+    /// The previous input asked to quit while jobs were running.
+    pub quit_confirm: bool,
     pub left: PaneState,
     pub right: PaneState,
     pub active: Pane,
@@ -407,8 +411,6 @@ pub struct AppState {
     pub show_menu: bool,
     pub menu_cursor: usize,
     // Terminal pane (right side, Ctrl+Shift+T toggle)
-    pub term: Option<TermPane>,
-    pub show_terminal: bool,
     // Directory history (Alt+H)
     pub dir_history: Vec<PathBuf>,
     pub show_history: bool,
@@ -449,6 +451,7 @@ impl Default for AppState {
         let bookmarks = vec![Location::Local(home.clone())];
         Self {
             should_quit: false,
+            quit_confirm: false,
             left: PaneState {
                 location: Location::Local(cwd),
                 cursor: 0,
@@ -459,6 +462,8 @@ impl Default for AppState {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             right: PaneState {
                 location: Location::Local(home),
@@ -470,6 +475,8 @@ impl Default for AppState {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             active: Pane::Left,
             selected: BTreeSet::new(),
@@ -548,8 +555,6 @@ impl Default for AppState {
             menu: Vec::new(),
             show_menu: false,
             menu_cursor: 0,
-            term: None,
-            show_terminal: false,
             dir_history: Vec::new(),
             show_history: false,
             file_search: false,
@@ -894,6 +899,21 @@ impl AppState {
         entries
     }
 
+    /// Re-read every host source from disk; used after any change to them.
+    pub fn reload_ssh_hosts(&mut self) {
+        self.ssh_hosts = crate::remote::ssh_config_manager::list_managed_hosts()
+            .into_values()
+            .collect();
+        self.ssh_host_cursor = self
+            .ssh_host_cursor
+            .min(self.ssh_hosts.len().saturating_sub(1));
+        let (hosts, problem) = crate::remote::hosts_config::load_hosts();
+        self.hosts = hosts;
+        if let Some(problem) = problem {
+            self.message = Some(problem);
+        }
+    }
+
     /// Currently-viewed file path (if viewer is open).
     pub fn viewer_file_path(&self) -> Option<PathBuf> {
         match &self.active_pane().location {
@@ -959,9 +979,7 @@ pub fn confirm_pending_keygen(state: &mut AppState) {
                         crate::app::remove_generated_key_pair(&p);
                     }
                 }
-                state.ssh_hosts = crate::remote::ssh_config_manager::list_managed_hosts()
-                    .into_values()
-                    .collect();
+                state.reload_ssh_hosts();
             } else {
                 // Host vanished between the check above and the find; drop key.
                 crate::app::remove_generated_key_pair(&p);
@@ -1199,6 +1217,8 @@ mod tests {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             right: crate::app::PaneState {
                 location: right.clone(),
@@ -1210,6 +1230,8 @@ mod tests {
                 split_ratio: 50,
                 split_cursor: 0,
                 split_active: false,
+                list_offset: 0,
+                split_list_offset: 0,
             },
             ..AppState::default()
         }
