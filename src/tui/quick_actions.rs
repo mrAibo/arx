@@ -1,3 +1,4 @@
+use super::pick_list;
 use arx::app::{Action, AppState, QuickActionPrompt};
 use arx::effect_dispatcher::{EffectDispatcher, EffectLane, EffectScope};
 use arx::effects::{Effect, EffectEvent};
@@ -198,6 +199,12 @@ pub(super) fn submit_prompt(
     command: String,
     effect_dispatcher: &EffectDispatcher,
 ) -> bool {
+    if let QuickActionPrompt::SearchContents { dir } = prompt {
+        let title = format!("Searching for \"{command}\" (Esc: stop)");
+        let effect = Effect::SearchContents { dir, text: command };
+        pick_list::open(state, title, effect, effect_dispatcher);
+        return false;
+    }
     if state.pending_effect(EffectLane::QuickAction).is_some() {
         state.message = Some("Another Quick Action is still in progress".into());
         return true;
@@ -224,6 +231,7 @@ pub(super) fn submit_prompt(
                 "Compressing to tar.gz…",
             )
         }
+        QuickActionPrompt::SearchContents { .. } => return false,
         QuickActionPrompt::Rename { dir, name } => {
             // The old name may be selected; do not leave a stale selection behind.
             state.clear_selection();

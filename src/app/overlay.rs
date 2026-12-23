@@ -25,6 +25,7 @@ pub enum OverlayKind {
     ContextMenu,
     SyncPreview,
     SshHosts,
+    PickList,
 }
 
 impl AppState {
@@ -64,6 +65,8 @@ impl AppState {
             Some(OverlayKind::ContextMenu)
         } else if self.show_ssh_hosts {
             Some(OverlayKind::SshHosts)
+        } else if self.pick_list.is_some() {
+            Some(OverlayKind::PickList)
         } else {
             None
         }
@@ -86,6 +89,7 @@ impl AppState {
         self.show_filesystems = false;
         self.show_context_menu = false;
         self.show_ssh_hosts = false;
+        self.pick_list = None;
     }
 
     pub fn open_overlay(&mut self, overlay: OverlayKind) {
@@ -134,6 +138,8 @@ impl AppState {
                 self.reload_ssh_hosts();
                 self.ssh_host_status = None;
             }
+            // The caller sets `pick_list`: its presence is the open state.
+            OverlayKind::PickList => {}
             // SyncPreview uses `active_overlay()` as an exclusive semantic
             // owner, but its visible state is the presence of a workspace
             // plan. No second mutable boolean is introduced.

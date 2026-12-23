@@ -122,6 +122,8 @@ arx
 | **F8** | Delete — Local trash; confirmed SFTP delete; S3 files and whole folders after showing the object count and size; WebDAV supports safe bounded recursive delete for one or more exact selected collection roots |
 | Shift+F6 | Rename |
 | Ctrl+U | Swap panes |
+| Alt+F | Find text in all files below the active local folder; Enter shows the file |
+| Alt+X | Trash: list deleted local files; Enter puts one back |
 | Ctrl+X C / L / O / S | chmod / hardlink / chown / symlink |
 | Ctrl+\\ | Toggle split pane |
 

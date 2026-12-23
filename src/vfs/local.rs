@@ -196,10 +196,34 @@ impl LocalFs {
     /// Move files to trash (~/.local/share/Trash) instead of permanent delete.
     /// Creates .trashinfo files per the Freedesktop spec so any desktop can restore them.
     pub fn delete_files(dir: &Path, names: &[String]) -> io::Result<usize> {
-        let base = dirs::data_dir()
-            .map(|d| d.join("Trash"))
-            .unwrap_or_else(|| PathBuf::from("/tmp/arx-trash"));
-        trash_into(&base, dir, names)
+        trash_into(&trash_dir(), dir, names)
+    }
+
+    /// What is in the trash, newest first.
+    pub fn list_trash() -> io::Result<Vec<TrashEntry>> {
+        list_trash_in(&trash_dir())
+    }
+
+    /// Move an item back to where it was. An existing file is never replaced.
+    pub fn restore_trash(entry: &TrashEntry) -> io::Result<()> {
+        // The trash is shared with the desktop: it may have changed meanwhile.
+        if read_trash_info(&entry.info).as_ref() != Some(entry) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "this item is no longer in the trash",
+            ));
+        }
+        if entry_exists(&entry.original)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", entry.original.display()),
+            ));
+        }
+        if let Some(parent) = entry.original.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        move_entry(&entry.file()?, &entry.original, &mut |_| Ok(()))?;
+        fs::remove_file(&entry.info)
     }
 
     /// Read first N lines of a text file. Returns empty for binary/large files.
@@ -224,6 +248,57 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn trash_dir() -> PathBuf {
+    dirs::data_dir()
+        .map(|d| d.join("Trash"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/arx-trash"))
+}
+
+/// One item in the trash, as its .trashinfo file describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashEntry {
+    info: PathBuf,
+    pub original: PathBuf,
+    /// `2026-01-31T12:00:00`
+    pub deleted: String,
+}
+
+impl TrashEntry {
+    /// `info/NAME.trashinfo` describes `files/NAME`.
+    fn file(&self) -> io::Result<PathBuf> {
+        let base = self.info.parent().and_then(Path::parent);
+        match (base, self.info.file_stem()) {
+            (Some(base), Some(name)) => Ok(base.join("files").join(name)),
+            _ => Err(io::Error::other("unexpected trash layout")),
+        }
+    }
+}
+
+fn read_trash_info(info: &Path) -> Option<TrashEntry> {
+    let text = fs::read_to_string(info).ok()?;
+    let value = |key| text.lines().find_map(|line| line.strip_prefix(key));
+    let url = url::Url::parse(&format!("file://{}", value("Path=")?)).ok()?;
+    let entry = TrashEntry {
+        info: info.to_path_buf(),
+        original: url.to_file_path().ok()?,
+        deleted: value("DeletionDate=").unwrap_or_default().to_string(),
+    };
+    entry_exists(&entry.file().ok()?).ok()?.then_some(entry)
+}
+
+fn list_trash_in(base: &Path) -> io::Result<Vec<TrashEntry>> {
+    let infos = match fs::read_dir(base.join("info")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        infos => infos?,
+    };
+    let mut entries = Vec::new();
+    for info in infos {
+        entries.extend(read_trash_info(&info?.path()));
+    }
+    entries.sort_by(|a, b| (&b.deleted, &a.original).cmp(&(&a.deleted, &b.original)));
+    Ok(entries)
 }
 
 fn trash_into(base: &Path, dir: &Path, names: &[String]) -> io::Result<usize> {
@@ -622,5 +697,30 @@ mod tests {
         assert_eq!(seen, data.len() as u64);
         let total = |is_move| LocalFs::bytes_to_copy(src.path(), dst.path(), &names, is_move);
         assert_eq!((total(false), total(true)), (seen, 0));
+    }
+
+    #[test]
+    fn trash_is_listed_and_restored_without_replacing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("Trash");
+        assert!(list_trash_in(&base).unwrap().is_empty());
+        let home = fs::canonicalize(dir.path()).unwrap().join("деревня 100%");
+        fs::create_dir(&home).unwrap();
+        let file = home.join("a b.txt");
+        fs::write(&file, "old").unwrap();
+        trash_into(&base, &home, &["a b.txt".into()]).unwrap();
+
+        let entry = list_trash_in(&base).unwrap().remove(0);
+        assert_eq!(entry.original, file);
+        fs::write(&file, "new").unwrap();
+        assert!(LocalFs::restore_trash(&entry).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+
+        // The folder is created again when it is gone too.
+        fs::remove_dir_all(&home).unwrap();
+        LocalFs::restore_trash(&entry).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert!(list_trash_in(&base).unwrap().is_empty());
+        assert!(LocalFs::restore_trash(&entry).is_err());
     }
 }

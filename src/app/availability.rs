@@ -261,6 +261,8 @@ pub(crate) fn default_action_availability(id: ActionId, ctx: &ActionContext) -> 
         | ActionId::DecreaseSplitRatio
         | ActionId::IncreaseSplitRatio
         | ActionId::OpenHotlist
+        | ActionId::OpenTrash
+        | ActionId::SearchContents
         | ActionId::OpenInFileManager
         | ActionId::OpenSmartTree
         | ActionId::OpenInfrastructureCenter => ActionAvailability::Available,

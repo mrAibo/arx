@@ -39,6 +39,8 @@ pub use command_center::{
 };
 mod overlay;
 pub use overlay::OverlayKind;
+mod pick_list;
+pub use pick_list::{PickList, PickTarget};
 mod quick_action_prompt;
 pub use quick_action_prompt::QuickActionPrompt;
 mod remote_workspace;
@@ -423,6 +425,9 @@ pub struct AppState {
     pub panel_ratio: u16,
     // Command bar hitboxes computed during render, consumed by mouse handler
     pub command_hitboxes: Vec<CommandHitbox>,
+    pub pick_list: Option<PickList>,
+    /// Put the cursor on this name once the location is shown.
+    pub focus_name: Option<(Location, String)>,
     pub show_hotlist: bool,
     pub hotlist_cursor: usize,
     pub hotlist_entries: Vec<PathBuf>,
@@ -562,6 +567,8 @@ impl Default for AppState {
             search_matches: Vec::new(),
             search_index: 0,
             panel_ratio: 50,
+            pick_list: None,
+            focus_name: None,
             show_hotlist: false,
             hotlist_cursor: 0,
             hotlist_entries: Vec::new(),

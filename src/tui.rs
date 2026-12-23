@@ -72,6 +72,7 @@ mod jobs;
 #[cfg(test)]
 mod key_tests;
 mod mouse;
+mod pick_list;
 mod split_layout;
 use mouse::{ContextMenuState, ContextMenuTarget, MouseUiState};
 use split_layout::SplitSection;
@@ -199,6 +200,7 @@ async fn event_loop(
         );
         let left_filtered: Vec<&Entry> = left_visible.iter().map(VisiblePaneRow::entry).collect();
         let right_filtered: Vec<&Entry> = right_visible.iter().map(VisiblePaneRow::entry).collect();
+        focus_named_row(&mut state, &left_visible, &right_visible);
         // clamp cursors — #16: both subview cursors clamp against the SAME
         // visible listing length.
         let left_max = left_visible.len().saturating_sub(1);
@@ -459,6 +461,29 @@ fn schedule_pane_navigation(
 ) {
     let id = loader.load(pane, location.clone(), purpose);
     state.register_pane_load(pane, id, location, purpose);
+}
+
+/// Finish "show this file": once its folder is loaded, move the cursor to it.
+fn focus_named_row(state: &mut AppState, left: &[VisiblePaneRow], right: &[VisiblePaneRow]) {
+    let rows = if state.active == Pane::Left {
+        left
+    } else {
+        right
+    };
+    let Some((location, name)) = &state.focus_name else {
+        return;
+    };
+    if state.pending_pane_targets.contains_key(&state.active) {
+        return;
+    }
+    if *location == state.active_pane().location
+        && let Some(row) = rows.iter().position(|row| row.entry().name == *name)
+    {
+        let pane = state.active_pane_mut();
+        pane.cursor = row;
+        pane.split_cursor = row;
+    }
+    state.focus_name = None;
 }
 
 fn schedule_active_pane_load(loader: &PaneLoader, state: &mut AppState) {
@@ -1056,6 +1081,9 @@ fn render(
     // Hotlist overlay
     if state.show_hotlist {
         hotlist::render(frame, area, state);
+    }
+    if let Some(list) = &state.pick_list {
+        pick_list::render(frame, area, list);
     }
     if state.show_tab_switcher {
         render_tab_switcher(frame, area, state);
@@ -1833,6 +1861,21 @@ async fn dispatch_ui_action(
             state.message = Some(format!("Split ratio {}%", pane.split_ratio));
         }
         Action::OpenHotlist => hotlist::open(state),
+        Action::SearchContents => {
+            let Location::Local(dir) = state.active_pane().location.clone() else {
+                state.message = Some("Searching file contents works in local folders only".into());
+                return Ok(());
+            };
+            state.pending_mkdir_location = None;
+            state.pending_quick_action_prompt =
+                Some(arx::app::QuickActionPrompt::SearchContents { dir });
+            state.cmd.clear();
+            state.cmd_input = true;
+        }
+        Action::OpenTrash => {
+            let title = "Trash".to_string();
+            pick_list::open(state, title, Effect::ListTrash, effect_dispatcher);
+        }
         Action::OpenInFileManager => {
             let Location::Local(dir) = &state.active_pane().location else {
                 state.message = Some("Open in file manager is currently local-only".into());

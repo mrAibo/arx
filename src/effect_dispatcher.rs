@@ -28,6 +28,7 @@ pub enum EffectLane {
     LeftPane,
     RightPane,
     DeletePreview,
+    PickList,
     Infrastructure,
     Tree,
 }

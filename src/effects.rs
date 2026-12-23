@@ -59,6 +59,11 @@ pub enum Effect {
         listed: ListedEntry,
     },
     /// Count what an S3 folder delete would remove, before asking the user.
+    ListTrash,
+    SearchContents {
+        dir: PathBuf,
+        text: String,
+    },
     ListS3DeleteTargets {
         location: Location,
         targets: Vec<RemoteDeleteTarget>,
@@ -218,6 +223,11 @@ pub enum EffectEvent {
     },
     GitStatus {
         suffix: String,
+    },
+    /// Title and rows of the open pick list.
+    PickListReady {
+        title: String,
+        rows: Vec<(String, crate::app::PickTarget)>,
     },
     S3DeleteTargets {
         result: Result<Vec<S3ObjectInfo>, String>,

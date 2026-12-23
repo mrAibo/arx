@@ -592,6 +592,13 @@ pub(super) async fn handle_event(
                 });
             }
 
+            if pick_list::handle_key(&mut *state, key, pane_loader, sync, effect_dispatcher) {
+                return Ok(InputDispatchOutcome {
+                    flow: InputFlow::ContinueLoop,
+                    entry_mutation: EntryMutation::None,
+                });
+            }
+
             if hosts::handle_key(&mut *state, key, pane_loader) {
                 return Ok(InputDispatchOutcome {
                     flow: InputFlow::ContinueLoop,

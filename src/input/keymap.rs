@@ -237,6 +237,16 @@ impl Default for Keymap {
                 vec![KeyStroke::new(F(12), KeyModifiers::NONE)],
                 Action::OpenSshHosts,
             ),
+            KeyBinding::new(
+                Browser,
+                vec![KeyStroke::new(Char('f'), KeyModifiers::ALT)],
+                Action::SearchContents,
+            ),
+            KeyBinding::new(
+                Browser,
+                vec![KeyStroke::new(Char('x'), KeyModifiers::ALT)],
+                Action::OpenTrash,
+            ),
             // Storage Inspector: fixed default binding (formerly hard-coded Alt+U)
             KeyBinding::new(
                 Browser,
@@ -702,6 +712,8 @@ fn is_bindable(context: ConfigContext, id: ActionId) -> bool {
                 | OpenSmartTree
                 | OpenInfrastructureCenter
                 | OpenHotlist
+                | OpenTrash
+                | SearchContents
                 | OpenInFileManager
         ),
         ConfigContext::SyncPreview => matches!(

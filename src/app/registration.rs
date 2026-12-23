@@ -416,6 +416,28 @@ static REGISTRATIONS: &[Registration] = &[
         policy: AvailabilityPolicy::Default,
     },
     Registration {
+        action: Action::OpenTrash,
+        meta: ActionMeta {
+            id: ActionId::OpenTrash,
+            label: "Trash",
+            description: "show deleted local files and put one back",
+            category: ActionCategory::Files,
+            destructive: false,
+        },
+        policy: AvailabilityPolicy::Always,
+    },
+    Registration {
+        action: Action::SearchContents,
+        meta: ActionMeta {
+            id: ActionId::SearchContents,
+            label: "Find text in files",
+            description: "search the contents of all files below the active local folder",
+            category: ActionCategory::Files,
+            destructive: false,
+        },
+        policy: AvailabilityPolicy::Always,
+    },
+    Registration {
         action: Action::OpenHotlist,
         meta: ActionMeta {
             id: ActionId::OpenHotlist,
@@ -687,6 +709,8 @@ impl ActionId {
             ActionId::OpenSshHosts => "open_ssh_hosts",
             ActionId::OpenHelp => "open_help",
             ActionId::OpenHotlist => "open_hotlist",
+            ActionId::OpenTrash => "open_trash",
+            ActionId::SearchContents => "search_contents",
             ActionId::OpenInFileManager => "open_in_file_manager",
             ActionId::BeginSymlink => "begin_symlink",
             ActionId::BeginChmod => "begin_chmod",
@@ -751,6 +775,8 @@ impl std::str::FromStr for ActionId {
             "open_ssh_hosts" => Ok(ActionId::OpenSshHosts),
             "open_help" => Ok(ActionId::OpenHelp),
             "open_hotlist" => Ok(ActionId::OpenHotlist),
+            "open_trash" => Ok(ActionId::OpenTrash),
+            "search_contents" => Ok(ActionId::SearchContents),
             "open_in_file_manager" => Ok(ActionId::OpenInFileManager),
             "begin_symlink" => Ok(ActionId::BeginSymlink),
             "begin_chmod" => Ok(ActionId::BeginChmod),

@@ -127,6 +127,13 @@ pub(super) fn apply_effect_event(state: &mut AppState, lane: EffectLane, event: 
             state.message = Some(title);
         }
         EffectEvent::GitStatus { suffix } => state.git_status = suffix,
+        EffectEvent::PickListReady { title, rows } => {
+            if let Some(list) = state.pick_list.as_mut() {
+                list.title = title;
+                list.rows = rows;
+                list.loading = false;
+            }
+        }
         EffectEvent::S3DeleteTargets { result } => {
             // Still the question that asked for the count: a closed one is gone
             // and a newer one has its own effect id.
@@ -292,6 +299,9 @@ pub(super) fn apply_effect_event(state: &mut AppState, lane: EffectLane, event: 
                     Some(format!("{label} failed: {error}")),
                 );
             } else {
+                if lane == EffectLane::PickList {
+                    state.pick_list = None;
+                }
                 state.message = Some(format!("{label} failed: {error}"));
             }
         }

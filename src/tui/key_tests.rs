@@ -482,6 +482,24 @@ async fn direct_selection_works_on_every_provider() {
 }
 
 #[tokio::test]
+async fn text_search_shows_the_found_file() {
+    let mut ui = Ui::new(&["left/a", "left/sub/b", "left/sub/needle.txt"]).await;
+    ui.chord(KeyCode::Char('f'), KeyModifiers::ALT).await;
+    ui.text("SUB/NEEDLE").await;
+    ui.key(KeyCode::Enter).await;
+    ui.settle().await;
+    let list = ui.state.pick_list.as_ref().unwrap();
+    assert_eq!(list.rows.len(), 1);
+    assert_eq!(list.rows[0].0, "sub/needle.txt:1:left/sub/needle.txt");
+
+    ui.key(KeyCode::Enter).await;
+    ui.settle().await;
+    let dir = ui.dir.path().join("left/sub");
+    assert_eq!(ui.state.left.location, Location::Local(dir));
+    assert!(ui.state.pick_list.is_none());
+}
+
+#[tokio::test]
 async fn s3_folder_delete_cannot_be_confirmed_before_it_is_counted() {
     let mut ui = Ui::new(&["left/a"]).await;
     ui.state.pending_delete = Some(arx::vfs::RemoteDeletePlan {

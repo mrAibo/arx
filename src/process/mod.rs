@@ -9,11 +9,13 @@ use std::process::Output;
 
 use tokio::process::Command;
 
+use crate::app::PickTarget;
 use crate::effects::{Effect, EffectEvent, ProgressSlot};
 use crate::services::{
-    DesktopService, DiffService, FileInfoService, GitService, InfrastructureService,
+    ContentSearch, DesktopService, DiffService, FileInfoService, GitService, InfrastructureService,
     PreviewService, QuickActionService, TreeService, preview,
 };
+use crate::vfs::local::LocalFs;
 use crate::vfs::{
     CancellationFlag, MAX_REMOTE_EDIT_BYTES, ProviderRegistry, RemoteEditSession, RemoteEditState,
     RemoteWriteFailureKind, remote_write_failure_kind,
@@ -172,6 +174,42 @@ impl ProcessService {
                 result: QuickActionService::execute(request, cancellation).await,
             },
 
+            Effect::SearchContents { dir, text } => {
+                match ContentSearch::run(&dir, &text, cancellation).await {
+                    Ok((rows, cut)) => EffectEvent::PickListReady {
+                        title: format!(
+                            "{}{} match(es) for \"{text}\" (Enter: show, Esc: close)",
+                            if cut { "First " } else { "" },
+                            rows.len()
+                        ),
+                        rows,
+                    },
+                    Err(error) => EffectEvent::Failed {
+                        label: "Search".into(),
+                        error: error.to_string(),
+                    },
+                }
+            }
+            Effect::ListTrash => {
+                let listed = tokio::task::spawn_blocking(LocalFs::list_trash).await;
+                match listed.map_err(std::io::Error::other).and_then(|r| r) {
+                    Ok(entries) => EffectEvent::PickListReady {
+                        title: format!("Trash: {} (Enter: restore, Esc: close)", entries.len()),
+                        rows: entries
+                            .into_iter()
+                            .map(|entry| {
+                                let (deleted, path) = (&entry.deleted, entry.original.display());
+                                let label = format!("{}  {path}", deleted.replace('T', " "));
+                                (label, PickTarget::Restore(entry))
+                            })
+                            .collect(),
+                    },
+                    Err(error) => EffectEvent::Failed {
+                        label: "Trash".into(),
+                        error: error.to_string(),
+                    },
+                }
+            }
             Effect::ListS3DeleteTargets { location, targets } => EffectEvent::S3DeleteTargets {
                 result: registry
                     .list_s3_folders_at(&location, &targets)
