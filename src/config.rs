@@ -22,6 +22,9 @@ pub struct ArxConfig {
     /// and conflict detection happen in the effective-keymap builder.
     #[serde(default)]
     pub keybindings: Vec<KeybindingConfig>,
+    /// What was wrong with the file, for the user; never read from it.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 /// One raw user keybinding override row (#214).
@@ -83,32 +86,17 @@ pub struct UiConfig {
     pub editor: Option<String>,
 }
 
+/// A file that cannot be used falls back to the defaults and says why in
+/// `warnings`.
 pub fn load() -> ArxConfig {
     let path = config_path();
-    if path.exists() {
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match parse_config(&content) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    // ponytail: malformed/invalid config → preserve existing fallback
-                    eprintln!(
-                        "arx: invalid config {}: {e}",
-                        sanitize_diag(&path.to_string_lossy())
-                    );
-                    ArxConfig::default()
-                }
-            },
-            Err(e) => {
-                eprintln!(
-                    "arx: cannot read config {}: {e}",
-                    sanitize_diag(&path.to_string_lossy())
-                );
-                ArxConfig::default()
-            }
-        }
-    } else {
-        ArxConfig::default()
+    if !path.exists() {
+        return ArxConfig::default();
     }
+    load_from_path(&path).unwrap_or_else(|error| ArxConfig {
+        warnings: vec![format!("using the default config: {error}")],
+        ..ArxConfig::default()
+    })
 }
 
 /// Strictly load the config from an EXPLICIT path (#214).
@@ -283,11 +271,69 @@ pub struct S3Config {
 /// fallback). Validation inspects with `trim().is_empty()` but never rewrites
 /// accepted strings.
 pub fn parse_config(content: &str) -> Result<ArxConfig, String> {
-    let cfg: ArxConfig = toml::from_str(content).map_err(|e| e.to_string())?;
+    let mut cfg: ArxConfig = toml::from_str(content).map_err(|e| e.to_string())?;
+    let table: toml::Table = toml::from_str(content).map_err(|e| e.to_string())?;
+    unknown_keys("", &table, &mut cfg.warnings);
     validate_s3(&cfg.s3.targets)?;
     validate_webdav(&cfg.webdav.targets)?;
     validate_transfer(&cfg.transfer)?;
     Ok(cfg)
+}
+
+/// Every key ARX reads, by section. `ui.theme` never did anything but is in old
+/// files.
+const KNOWN_KEYS: &[(&str, &[&str])] = &[
+    ("", &["ui", "s3", "webdav", "transfer", "keybindings"]),
+    ("ui", &["show_hidden", "editor", "theme"]),
+    ("s3", &["targets"]),
+    (
+        "s3.targets",
+        &[
+            "id",
+            "name",
+            "bucket",
+            "region",
+            "profile",
+            "endpoint_url",
+            "force_path_style",
+        ],
+    ),
+    ("webdav", &["targets"]),
+    ("webdav.targets", &["id", "name", "url", "username", "auth"]),
+    ("transfer", &["concurrency"]),
+    ("keybindings", &["context", "action", "keys", "disabled"]),
+];
+
+/// Report keys ARX does not read: a misspelt one would otherwise do nothing,
+/// silently. Only names are reported, never values.
+fn unknown_keys(section: &str, table: &toml::Table, warnings: &mut Vec<String>) {
+    let known = KNOWN_KEYS
+        .iter()
+        .find(|(name, _)| *name == section)
+        .map_or(&[][..], |(_, keys)| keys);
+    for (key, value) in table {
+        let path = if section.is_empty() {
+            key.clone()
+        } else {
+            format!("{section}.{key}")
+        };
+        if !known.contains(&key.as_str()) {
+            let warning = format!("config: unknown key `{}` is ignored", sanitize_diag(&path));
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+            continue;
+        }
+        match value {
+            toml::Value::Table(inner) => unknown_keys(&path, inner, warnings),
+            toml::Value::Array(items) => {
+                for inner in items.iter().filter_map(toml::Value::as_table) {
+                    unknown_keys(&path, inner, warnings);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Validate the `[transfer]` section. Out-of-range `concurrency` (zero or
@@ -349,6 +395,53 @@ mod tests {
     fn config_with_the_removed_theme_key_still_loads() {
         let cfg = parse_config("[ui]\ntheme = \"dark\"\nshow_hidden = true\n").unwrap();
         assert!(cfg.ui.show_hidden);
+        assert!(cfg.warnings.is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_and_the_rest_still_works() {
+        let cfg = parse_config(
+            r#"
+            [ui]
+            show_hiden = true
+            [s3_targets.mine]
+            bucket = "b"
+            [[webdav.targets]]
+            id = "dav"
+            name = "Dav"
+            url = "https://dav.example"
+            username = "u"
+            password = "SECRET"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.webdav.targets.len(), 1);
+        assert_eq!(cfg.warnings.len(), 3, "{:?}", cfg.warnings);
+        for key in [
+            "`ui.show_hiden`",
+            "`s3_targets`",
+            "`webdav.targets.password`",
+        ] {
+            assert!(cfg.warnings.iter().any(|w| w.contains(key)), "{key}");
+        }
+        assert!(!format!("{:?}", cfg.warnings).contains("SECRET"));
+    }
+
+    // The examples in the documentation must be what ARX reads.
+    #[test]
+    fn documented_config_examples_load_without_warnings() {
+        let docs = include_str!("../docs/CONFIGURATION.md");
+        let example: String = docs
+            .split("```toml\n")
+            .skip(1)
+            .filter_map(|rest| rest.split("```").next())
+            .collect();
+        let cfg = parse_config(&example).unwrap();
+        assert_eq!(cfg.warnings, Vec::<String>::new());
+        assert_eq!(cfg.s3.targets.len(), 1);
+        assert_eq!(cfg.webdav.targets.len(), 1);
+        assert_eq!(cfg.keybindings.len(), 1);
+        assert!(crate::input::Keymap::effective(&cfg.keybindings).is_ok());
     }
 
     #[test]

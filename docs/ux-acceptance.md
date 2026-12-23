@@ -54,12 +54,12 @@ Repeat for `fixture.tar`, `fixture.tar.gz`, and `fixture.zip`.
 
 Security fixtures belong in deterministic integration tests: absolute paths, `..`, symlinks, devices, duplicate members, and member-count/depth/byte bounds. Manual acceptance must never extract an untrusted archive.
 
-## Split panes and embedded terminal
+## Split panes and shell
 
 - Open vertical and horizontal splits; verify Tab/focus and clicks target the highlighted subview.
 - Right-click secondary rows and verify the frozen target does not change when the cursor moves.
-- Open/close embedded terminal; verify Commander input resumes and pane state survives.
-- Resize with viewer, context menu, split, and terminal open; verify no stale hitboxes or wrong-target actions.
+- Open a shell (Ctrl+X T), stop a command with Ctrl+C, exit; verify Commander input resumes and pane state survives.
+- Resize with viewer, context menu, and split open; verify no stale hitboxes or wrong-target actions.
 
 ## Remote-provider follow-up matrix
 

@@ -44,9 +44,6 @@ pub(super) async fn handle_event(
         state.dismiss_session_callout();
     }
     match event {
-        Event::Key(key) if state.show_terminal && state.active == Pane::Right => {
-            embedded_terminal::handle_key(&mut *state, key);
-        }
         Event::Mouse(mouse) => {
             // #10 review fix: while the context menu is open it is the FIRST
             // mouse owner — before CommandBar hitboxes and pane classification.
@@ -72,9 +69,12 @@ pub(super) async fn handle_event(
                     entry_mutation: EntryMutation::None,
                 });
             }
-            // An open prompt belongs to the pane it was started from: a click must
-            // not switch panes underneath it.
-            if state.cmd_input {
+            // An open prompt or delete question belongs to the pane it was started
+            // from: a click must not switch panes underneath it.
+            if state.cmd_input
+                || state.pending_delete.is_some()
+                || state.pending_webdav_delete.is_some()
+            {
                 return Ok(InputDispatchOutcome {
                     flow: InputFlow::ContinueLoop,
                     entry_mutation: EntryMutation::None,
@@ -106,11 +106,6 @@ pub(super) async fn handle_event(
                         }
                     };
                     let focused = rows.get(cursor).copied();
-                    let other_focused_row = if state.active == Pane::Left {
-                        right_visible.get(state.right.cursor).copied()
-                    } else {
-                        left_visible.get(state.left.cursor).copied()
-                    };
                     let visible_count = entries.len();
                     let active_listed: Vec<&ListedEntry> =
                         rows.iter().filter_map(|row| row.listed()).collect();
@@ -120,7 +115,6 @@ pub(super) async fn handle_event(
                             &mut *state,
                             action,
                             focused,
-                            other_focused_row,
                             entries,
                             &active_listed,
                             visible_count,
@@ -294,7 +288,6 @@ pub(super) async fn handle_event(
                             &mut *state,
                             Action::ConfirmRemoteDelete,
                             None, // no focused entry during confirmation
-                            None,
                             &[],
                             &[],
                             0,
@@ -316,7 +309,6 @@ pub(super) async fn handle_event(
                         dispatch_ui_action(
                             &mut *state,
                             Action::CancelRemoteDelete,
-                            None,
                             None,
                             &[],
                             &[],
@@ -393,16 +385,10 @@ pub(super) async fn handle_event(
                             .filter_map(|row| row.listed())
                             .collect()
                     };
-                    let other_focused_row = if state.active == Pane::Left {
-                        right_visible.get(state.right.cursor).copied()
-                    } else {
-                        left_visible.get(state.left.cursor).copied()
-                    };
                     if let Some(effect) = execute_command_target(
                         &mut *state,
                         target,
                         focused_row,
-                        other_focused_row,
                         &active_entries,
                         &active_listed,
                         visible_count,
@@ -701,18 +687,12 @@ pub(super) async fn handle_event(
                     );
                     match action_availability(action.id(), &context) {
                         ActionAvailability::Available => {
-                            let other_focused_row = if state.active == Pane::Left {
-                                right_visible.get(state.right.cursor).copied()
-                            } else {
-                                left_visible.get(state.left.cursor).copied()
-                            };
                             let active_listed: Vec<&ListedEntry> =
                                 visible_rows.iter().filter_map(|row| row.listed()).collect();
                             dispatch_ui_action(
                                 &mut *state,
                                 action,
                                 visible_rows.get(cursor).copied(),
-                                other_focused_row,
                                 entries,
                                 &active_listed,
                                 entries.len(),
@@ -1044,15 +1024,9 @@ pub(super) async fn handle_event(
                 browser_input::BrowserRoute::ToggleHistory => {
                     state.show_history = !state.show_history;
                 }
-                // Ctrl+O: drop to subshell, restore on exit
+                // Ctrl+O: drop to a shell, restore on exit
                 browser_input::BrowserRoute::OpenSubshell => {
-                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-                    let shell_result = terminal_session
-                        .suspend_while(|| DesktopService::run_interactive_shell(&shell))
-                        .await?;
-                    if let Err(error) = shell_result {
-                        state.message = Some(format!("Shell failed: {error}"));
-                    }
+                    open_shell(state, terminal_session, pane_loader).await?;
                 }
                 browser_input::BrowserRoute::BeginGoTo => {
                     state.filter.clear();
@@ -1672,17 +1646,11 @@ async fn execute_context_action(
         .filter_map(|row| row.listed_entry())
         .collect();
     let active_listed: Vec<&ListedEntry> = visible.iter().filter_map(|row| row.listed()).collect();
-    let other_focused_row = if target_pane == Pane::Left {
-        right_visible.get(state.right.cursor).copied()
-    } else {
-        left_visible.get(state.left.cursor).copied()
-    };
 
     dispatch_ui_action(
         state,
         action,
         Some(focused_row),
-        other_focused_row,
         &active_entries,
         &active_listed,
         visible.len(),

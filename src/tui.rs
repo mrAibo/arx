@@ -62,7 +62,6 @@ pub use browser_input::validate_user_browser_bindings;
 mod command_bar;
 mod command_center;
 mod effect_responses;
-mod embedded_terminal;
 mod feature_registry;
 mod help;
 mod hosts;
@@ -140,6 +139,7 @@ async fn event_loop(
         menu: AppState::load_menu(),
         ..AppState::default()
     };
+    state.message = config_warning(&config.warnings);
     if let Some(workspace) = workspace {
         workspace.apply(&mut state);
     }
@@ -163,10 +163,6 @@ async fn event_loop(
     loop {
         if state.should_quit {
             break;
-        }
-        // Everything the shell printed so far goes into this frame.
-        if let Some(ref mut term) = state.term {
-            term.drain();
         }
         // Git may be slow in a large repository, so it runs in the background,
         // once per location.
@@ -223,6 +219,9 @@ async fn event_loop(
         split_right_list.select(Some(state.right.split_cursor));
 
         let msg = state.message.clone();
+        if terminal_session.take_repaint() {
+            terminal.clear()?;
+        }
         terminal.draw(|frame| {
             render(
                 frame,
@@ -260,7 +259,6 @@ async fn event_loop(
                 || !pending_input.is_empty()
                 || state.pending_editor
                 || event::poll(std::time::Duration::ZERO)?
-                || state.term.as_mut().is_some_and(|term| term.drain())
             {
                 break event;
             }
@@ -934,87 +932,59 @@ fn render(
             state.panel_mode,
         );
     }
-    if !embedded_terminal::render_if_active(frame, panes[1], state) {
-        if state.right.split {
-            let rects = split_layout::split_rects(
-                panes[1],
-                true,
-                state.right.split_orientation,
-                state.right.split_ratio,
+    if state.right.split {
+        let rects = split_layout::split_rects(
+            panes[1],
+            true,
+            state.right.split_orientation,
+            state.right.split_ratio,
+        );
+        let secondary_plan =
+            split_layout::render_plan(rects, state.active == Pane::Right, state.right.split_active);
+        if let Some(((a1, act1), _)) = secondary_plan {
+            right_list.select(Some(state.right.cursor));
+            render_pane(
+                frame,
+                a1,
+                &state.right,
+                right_entries,
+                pane_surface_state(state, Pane::Right, right_total_entries, right_entries.len()),
+                right_list,
+                act1,
+                right_selection,
+                &right_only,
+                state.panel_mode,
             );
-            let secondary_plan = split_layout::render_plan(
-                rects,
-                state.active == Pane::Right,
-                state.right.split_active,
-            );
-            if let Some(((a1, act1), _)) = secondary_plan {
-                right_list.select(Some(state.right.cursor));
-                render_pane(
-                    frame,
-                    a1,
-                    &state.right,
-                    right_entries,
-                    pane_surface_state(
-                        state,
-                        Pane::Right,
-                        right_total_entries,
-                        right_entries.len(),
-                    ),
-                    right_list,
-                    act1,
-                    right_selection,
-                    &right_only,
-                    state.panel_mode,
-                );
-                if let Some(secondary) = rects.secondary {
-                    let (_, act2) = split_layout::render_plan(
-                        rects,
-                        state.active == Pane::Right,
-                        state.right.split_active,
-                    )
-                    .unwrap()
-                    .1
-                    .unwrap();
-                    split_right_list.select(Some(state.right.split_cursor));
-                    render_pane(
-                        frame,
-                        secondary,
-                        &state.right,
-                        right_entries,
-                        pane_surface_state(
-                            state,
-                            Pane::Right,
-                            right_total_entries,
-                            right_entries.len(),
-                        ),
-                        split_right_list,
-                        act2,
-                        right_selection,
-                        &right_only,
-                        state.panel_mode,
-                    );
-                }
-            } else {
-                // Narrow axis: primary-only.
-                render_pane(
-                    frame,
-                    panes[1],
-                    &state.right,
-                    right_entries,
-                    pane_surface_state(
-                        state,
-                        Pane::Right,
-                        right_total_entries,
-                        right_entries.len(),
-                    ),
-                    right_list,
+            if let Some(secondary) = rects.secondary {
+                let (_, act2) = split_layout::render_plan(
+                    rects,
                     state.active == Pane::Right,
+                    state.right.split_active,
+                )
+                .unwrap()
+                .1
+                .unwrap();
+                split_right_list.select(Some(state.right.split_cursor));
+                render_pane(
+                    frame,
+                    secondary,
+                    &state.right,
+                    right_entries,
+                    pane_surface_state(
+                        state,
+                        Pane::Right,
+                        right_total_entries,
+                        right_entries.len(),
+                    ),
+                    split_right_list,
+                    act2,
                     right_selection,
                     &right_only,
                     state.panel_mode,
                 );
             }
         } else {
+            // Narrow axis: primary-only.
             render_pane(
                 frame,
                 panes[1],
@@ -1028,6 +998,19 @@ fn render(
                 state.panel_mode,
             );
         }
+    } else {
+        render_pane(
+            frame,
+            panes[1],
+            &state.right,
+            right_entries,
+            pane_surface_state(state, Pane::Right, right_total_entries, right_entries.len()),
+            right_list,
+            state.active == Pane::Right,
+            right_selection,
+            &right_only,
+            state.panel_mode,
+        );
     }
 
     // Help overlay
@@ -1650,12 +1633,42 @@ fn request_quit(
 }
 
 // ponytail: keep the one action seam instead of wrapping runtime services in a one-use context.
+/// One status line for config problems; `main` printed all of them in full.
+fn config_warning(warnings: &[String]) -> Option<String> {
+    let first = warnings.first()?.lines().next()?;
+    Some(match warnings.len() {
+        1 => first.to_string(),
+        n => format!("{first} (+{} more)", n - 1),
+    })
+}
+
+/// Hand the whole screen to a shell in the active pane's directory; a remote or
+/// archive pane has none, so the shell starts where ARX did.
+async fn open_shell(
+    state: &mut AppState,
+    terminal_session: &mut TuiTerminalSession,
+    pane_loader: &PaneLoader,
+) -> io::Result<()> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let cwd = match &state.active_pane().location {
+        Location::Local(dir) => Some(dir.clone()),
+        _ => None,
+    };
+    let result = terminal_session
+        .suspend_while(|| DesktopService::run_interactive_shell(&shell, cwd.as_deref()))
+        .await?;
+    if let Err(error) = result {
+        state.message = Some(format!("Shell failed: {error}"));
+    }
+    schedule_both_pane_loads(pane_loader, state);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_ui_action(
     state: &mut AppState,
     action: Action,
     focused_row: Option<VisiblePaneRow<'_>>,
-    other_focused_row: Option<VisiblePaneRow<'_>>,
     active_entries: &[&Entry],
     active_listed: &[&ListedEntry],
     visible_count: usize,
@@ -1667,8 +1680,8 @@ async fn dispatch_ui_action(
     configured_editor: Option<&str>,
     key_router: &mut KeyRouter,
 ) -> io::Result<()> {
-    if embedded_terminal::handle_action(state, &action) {
-        return Ok(());
+    if action == Action::OpenShell {
+        return open_shell(state, terminal_session, pane_loader).await;
     }
     // Exact ListedEntry identity is frozen before feature dispatch so S3
     // inspection never reconstructs remote identity from presentation names.
@@ -1690,16 +1703,7 @@ async fn dispatch_ui_action(
     }
     // `focused_listed` above remains the exact identity authority for preview/transfers too.
     // ponytail: passive pane's focused entry — needed for cross-pane S3 transfer
-    let other_listed = other_focused_row.and_then(|row| row.listed());
-    if transfers::handle_action(
-        state,
-        &action,
-        focused,
-        focused_listed,
-        other_listed,
-        active_listed,
-        sync,
-    ) {
+    if transfers::handle_action(state, &action, focused, focused_listed, active_listed, sync) {
         return Ok(());
     }
     if workspace::handle_action(state, &action, workspace_scanner, sync) {
@@ -2038,7 +2042,6 @@ async fn execute_command_target(
     state: &mut AppState,
     target: CommandTarget,
     focused: Option<VisiblePaneRow<'_>>,
-    other_focused_row: Option<VisiblePaneRow<'_>>,
     active_entries: &[&Entry],
     active_listed: &[&ListedEntry],
     visible_count: usize,
@@ -2056,7 +2059,6 @@ async fn execute_command_target(
                 state,
                 action,
                 focused,
-                other_focused_row,
                 active_entries,
                 active_listed,
                 visible_count,

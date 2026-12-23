@@ -223,12 +223,8 @@ impl Default for Keymap {
                 ],
                 Action::IncreaseSplitRatio,
             ),
-            // Ctrl+X T: embedded terminal (safe across emulators, unlike Ctrl+Shift+T)
-            KeyBinding::new(
-                Browser,
-                vec![ctrl('x'), plain('t')],
-                Action::ToggleEmbeddedTerminal,
-            ),
+            // Ctrl+X T: shell (safe across emulators, unlike Ctrl+Shift+T)
+            KeyBinding::new(Browser, vec![ctrl('x'), plain('t')], Action::OpenShell),
             KeyBinding::new(Browser, vec![ctrl('b')], Action::OpenBookmarks),
             KeyBinding::new(Browser, vec![ctrl('j')], Action::OpenJobs),
             KeyBinding::new(
@@ -686,7 +682,7 @@ fn is_bindable(context: ConfigContext, id: ActionId) -> bool {
                 | CloseSplitPane
                 | DecreaseSplitRatio
                 | IncreaseSplitRatio
-                | ToggleEmbeddedTerminal
+                | OpenShell
                 | OpenBookmarks
                 | OpenJobs
                 | OpenHosts

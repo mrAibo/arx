@@ -250,7 +250,7 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         Line::from("  F2             User menu (arx.menu)"),
         Line::from(format!("  {}Bookmarks", k(ActionId::OpenBookmarks))),
         Line::from(format!("  {}Background jobs", k(ActionId::OpenJobs))),
-        Line::from("  Ctrl+O         Shell (drop to subshell)"),
+        Line::from("  Ctrl+O         Shell here (exit returns to ARX)"),
         Line::from("  :              Command line"),
         Line::from(""),
         Line::from(Span::styled("Other", Style::default().fg(Color::Cyan))),

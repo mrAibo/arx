@@ -15,7 +15,6 @@ use crate::effect_dispatcher::{EffectId, EffectLane, EffectScope};
 use crate::jobs::Job;
 use crate::remote::Host;
 use crate::services::{PaneListingContinuation, PaneLoadId, PaneLoadPurpose, PanePageRequestId};
-use crate::terminal::TermPane;
 use crate::vfs::{Location, ProviderRegistry};
 use crate::vfs::{RemoteDeletePlan, RemoteEditSession};
 
@@ -412,8 +411,6 @@ pub struct AppState {
     pub show_menu: bool,
     pub menu_cursor: usize,
     // Terminal pane (right side, Ctrl+Shift+T toggle)
-    pub term: Option<TermPane>,
-    pub show_terminal: bool,
     // Directory history (Alt+H)
     pub dir_history: Vec<PathBuf>,
     pub show_history: bool,
@@ -558,8 +555,6 @@ impl Default for AppState {
             menu: Vec::new(),
             show_menu: false,
             menu_cursor: 0,
-            term: None,
-            show_terminal: false,
             dir_history: Vec::new(),
             show_history: false,
             file_search: false,

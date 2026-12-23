@@ -592,3 +592,72 @@ async fn escape_closes_infrastructure_center() {
     ui.key(KeyCode::Esc).await;
     assert_eq!(ui.state.active_overlay(), None);
 }
+
+/// The delete question names one server and folder. Nothing on screen may
+/// redirect it: not a click, nor whichever pane is active when it is answered.
+#[tokio::test]
+async fn webdav_delete_stays_on_the_server_it_asked_about() {
+    let mut ui = Ui::new(&[]).await;
+    // No password is stored for it, so the delete stops before any request.
+    ui.state.registry.register_webdav_targets(
+        &arx::config::parse_config(
+            "[[webdav.targets]]\nid = \"dav\"\nname = \"Dav\"\n\
+             url = \"http://127.0.0.1:9/\"\nusername = \"u\"\n",
+        )
+        .unwrap()
+        .webdav
+        .targets,
+    );
+    let dav = Location::WebDav {
+        target: "dav".into(),
+        path: "/docs/".into(),
+    };
+    ui.state.left.location = dav;
+    ui.left = vec![ListedEntry {
+        entry: Entry {
+            name: "tree".into(),
+            kind: EntryKind::Directory,
+            size: None,
+            modified_unix_ms: None,
+        },
+        identity: EntryIdentity::WebDavCollection(arx::vfs::WebDavCollectionRef {
+            target: "dav".into(),
+            href: "/docs/tree/".into(),
+        }),
+    }];
+    ui.key(KeyCode::Down).await;
+    ui.key(KeyCode::F(8)).await;
+    assert!(ui.state.pending_webdav_delete.is_some(), "{}", ui.message());
+
+    ui.screen();
+    for button in [MouseButton::Left, MouseButton::Right] {
+        ui.mouse(MouseEventKind::Down(button), 90, 3, false).await;
+    }
+    assert_eq!(ui.state.active, Pane::Left);
+    assert!(!ui.state.show_context_menu);
+    assert!(ui.state.pending_webdav_delete.is_some());
+
+    ui.state.active = Pane::Right;
+    ui.state.right.location = Location::WebDav {
+        target: "other".into(),
+        path: "/docs/".into(),
+    };
+    ui.key(KeyCode::Enter).await;
+    // The refusal names the server that was asked.
+    assert!(ui.message().ends_with(": dav"), "{}", ui.message());
+}
+
+#[tokio::test]
+async fn copy_into_an_empty_s3_bucket_queues_every_selected_file() {
+    let mut ui = Ui::new(&["left/a", "left/b", "left/c"]).await;
+    ui.state.right.location = Location::S3 {
+        target: "none".into(),
+        bucket: Some("bucket".into()),
+        prefix: String::new(),
+    };
+    ui.right.clear();
+    ui.text("*").await;
+    ui.key(KeyCode::F(5)).await;
+    assert_eq!(ui.message(), "Copy queued (3 files)");
+    assert_eq!(ui.runtime.job_manager.snapshot().len(), 3);
+}

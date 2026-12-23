@@ -1,47 +1,64 @@
 use super::*;
 
-// Build a frozen Local<->S3 single-object copy spec from the S3 pane's focused
-// identity and the Local pane's focused entry. The S3 `S3ObjectRef` is the sole
-// authority for bucket/key — `entry.name` is never used to derive S3 identity.
-// ponytail: one-file-per-op basic transfer; multi-object needs a later card
-fn build_s3_copy_spec(
-    src_provider: ProviderId,
+/// Download: the listed `S3ObjectRef` is the sole authority for bucket and key;
+/// the display name is never used to address S3.
+fn build_s3_download_spec(
     s3_listed: &ListedEntry,
-    local_listed: Option<&ListedEntry>,
-    s3_prefix: &str,
-    local_path: &std::path::Path,
+    local_dir: &std::path::Path,
 ) -> Result<arx::transfer::S3TransferSpec, String> {
-    let EntryIdentity::S3Object(s3_ref) = &s3_listed.identity else {
+    let EntryIdentity::S3Object(source) = &s3_listed.identity else {
         return Err("Copy supports a single S3 object only".into());
     };
-    if src_provider == ProviderId::S3 {
-        // Download: S3 -> Local. Destination key is the S3 key verbatim.
-        let basename = s3_ref.key.rsplit('/').next().unwrap_or(s3_ref.key.as_str());
-        let local_name =
-            arx::transfer::s3_download_local_name(s3_ref, basename).map_err(|e| e.to_string())?;
-        Ok(arx::transfer::S3TransferSpec::DownloadOne {
-            source: s3_ref.clone(),
-            local_destination: local_path.join(local_name),
+    let basename = source.key.rsplit('/').next().unwrap_or(&source.key);
+    let local_name =
+        arx::transfer::s3_download_local_name(source, basename).map_err(|e| e.to_string())?;
+    Ok(arx::transfer::S3TransferSpec::DownloadOne {
+        source: source.clone(),
+        local_destination: local_dir.join(local_name),
+    })
+}
+
+/// Upload: one spec per named file into the folder the S3 pane shows, which may
+/// be empty. Nothing is built unless every name can be uploaded.
+fn build_s3_upload_specs(
+    registry: &ProviderRegistry,
+    destination: &Location,
+    local_dir: &std::path::Path,
+    names: &[String],
+    local_rows: &[&ListedEntry],
+) -> Result<Vec<arx::transfer::S3TransferSpec>, String> {
+    let Location::S3 {
+        target,
+        bucket,
+        prefix,
+    } = destination
+    else {
+        return Err("S3 upload requires an S3 destination".into());
+    };
+    let bucket = match (bucket, registry.s3_target_binding(target)) {
+        (Some(bucket), _) => bucket.clone(),
+        (None, Some(arx::vfs::S3TargetBinding::BucketBound(bucket))) => bucket,
+        (None, _) => return Err("Open a bucket to copy into".into()),
+    };
+    names
+        .iter()
+        .map(|name| {
+            let row = local_rows
+                .iter()
+                .find(|row| row.entry.name == *name)
+                .ok_or_else(|| format!("{name} is no longer listed; review the selection"))?;
+            if row.entry.kind == EntryKind::Directory {
+                return Err(format!("S3 copy takes files only: {name} is a directory"));
+            }
+            let destination =
+                arx::transfer::s3_upload_destination_ref(target, &bucket, prefix, name)
+                    .map_err(|e| e.to_string())?;
+            Ok(arx::transfer::S3TransferSpec::UploadOne {
+                local_source: local_dir.join(name),
+                destination,
+            })
         })
-    } else {
-        // Upload: Local -> S3. Key is nav_prefix + local filename; target/bucket
-        // come from the frozen S3 identity.
-        let Some(local_listed) = local_listed else {
-            return Err("Select a local file to upload".into());
-        };
-        let filename = local_listed.entry.name.as_str();
-        let destination = arx::transfer::s3_upload_destination_ref(
-            &s3_ref.target,
-            &s3_ref.bucket,
-            s3_prefix,
-            filename,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(arx::transfer::S3TransferSpec::UploadOne {
-            local_source: local_path.join(filename),
-            destination,
-        })
-    }
+        .collect()
 }
 
 fn build_archive_copy_spec(
@@ -71,7 +88,6 @@ pub(super) fn handle_action(
     action: &Action,
     focused: Option<&Entry>,
     focused_listed: Option<&ListedEntry>,
-    other_listed: Option<&ListedEntry>,
     active_listed: &[&ListedEntry],
     sync: &SyncUiRuntime,
 ) -> bool {
@@ -130,49 +146,26 @@ pub(super) fn handle_action(
                     None
                 };
 
-            // S3 basic transfer: a single S3 object paired with a Local pane.
-            let s3_spec: Option<arx::transfer::S3TransferSpec> =
-                if src_provider == ProviderId::S3 || dst_provider == ProviderId::S3 {
-                    // The S3 object identity comes from the S3 pane's focused entry
-                    // (active or passive) — never reconstructed from entry.name.
-                    let s3_is_source = src_provider == ProviderId::S3;
-                    let (s3_listed, local_listed, local_path, s3_prefix) = if s3_is_source {
-                        let Location::Local(p) = &dst_loc else {
-                            state.message = Some("S3 download requires a Local destination".into());
-                            return true;
-                        };
-                        (focused_listed, other_listed, p.clone(), String::new())
-                    } else {
-                        let Location::S3 { prefix, .. } = &dst_loc else {
-                            state.message = Some("S3 upload requires an S3 destination".into());
-                            return true;
-                        };
-                        let Location::Local(p) = &src_loc else {
-                            state.message = Some("S3 upload requires a Local source".into());
-                            return true;
-                        };
-                        (other_listed, focused_listed, p.clone(), prefix.clone())
-                    };
-                    let Some(s3_listed) = s3_listed else {
-                        state.message = Some("Focus an S3 object to copy".into());
-                        return true;
-                    };
-                    match build_s3_copy_spec(
-                        src_provider,
-                        s3_listed,
-                        local_listed,
-                        &s3_prefix,
-                        &local_path,
-                    ) {
-                        Ok(spec) => Some(spec),
-                        Err(msg) => {
-                            state.message = Some(msg);
-                            return true;
-                        }
-                    }
-                } else {
-                    None
-                };
+            // S3: one spec, and so one job, per file.
+            let s3_specs = match (&src_loc, &dst_loc) {
+                (Location::S3 { .. }, Location::Local(dir)) => match focused_listed {
+                    Some(listed) => build_s3_download_spec(listed, dir).map(|spec| vec![spec]),
+                    None => Err("Focus an S3 object to copy".into()),
+                },
+                (Location::Local(dir), Location::S3 { .. }) => {
+                    build_s3_upload_specs(&state.registry, &dst_loc, dir, &names, active_listed)
+                }
+                (Location::S3 { .. }, _) => Err("S3 download requires a Local destination".into()),
+                (_, Location::S3 { .. }) => Err("S3 upload requires a Local source".into()),
+                _ => Ok(Vec::new()),
+            };
+            let s3_specs = match s3_specs {
+                Ok(specs) => specs,
+                Err(message) => {
+                    state.message = Some(message);
+                    return true;
+                }
+            };
 
             // WebDAV transfer: resolve one or many roots only from CURRENT
             // real rows of the ACTIVE source pane. Multi-selection is frozen as
@@ -201,7 +194,7 @@ pub(super) fn handle_action(
 
             let mut executors =
                 arx::transfer::probe::local_executors(arx::transfer::probe::detect_local_tools());
-            if s3_spec.is_some() {
+            if !s3_specs.is_empty() {
                 executors.s3 = true;
             }
             if webdav_spec.is_some() {
@@ -217,26 +210,46 @@ pub(super) fn handle_action(
                 intent: arx::transfer::TransferIntent::Copy,
                 executors,
                 delete_extraneous: false,
-                s3_spec,
+                s3_spec: None,
                 webdav_spec,
                 archive_spec,
             };
-            let plan = match arx::transfer::TransferPlanner::plan(request) {
-                Ok(p) => p,
-                Err(e) => {
-                    state.message = Some(e.to_string());
-                    return true;
-                }
+            let work: Vec<_> = if s3_specs.is_empty() {
+                vec![(request, names)]
+            } else {
+                s3_specs
+                    .into_iter()
+                    .zip(names)
+                    .map(|(spec, name)| {
+                        let mut request = request.clone();
+                        request.s3_spec = Some(spec);
+                        (request, vec![name])
+                    })
+                    .collect()
             };
-            let id = match sync.transfers.enqueue(plan, names) {
-                Ok(id) => id,
-                Err(e) => {
-                    state.message = Some(e.to_string());
-                    return true;
+            let count = work.len();
+            let mut queued = String::new();
+            for (request, names) in work {
+                let id = arx::transfer::TransferPlanner::plan(request)
+                    .map_err(|e| e.to_string())
+                    .and_then(|plan| {
+                        sync.transfers
+                            .enqueue(plan, names)
+                            .map_err(|e| e.to_string())
+                    });
+                match id {
+                    Ok(id) => queued = id,
+                    Err(message) => {
+                        state.message = Some(message);
+                        return true;
+                    }
                 }
-            };
+            }
             state.jobs = sync.jobs.snapshot();
-            state.message = Some(format!("Copy queued ({id})"));
+            state.message = Some(match count {
+                1 => format!("Copy queued ({queued})"),
+                _ => format!("Copy queued ({count} files)"),
+            });
             state.clear_selection();
             true
         }
@@ -361,56 +374,72 @@ mod tests {
     };
     use arx::vfs::CapabilitySet;
 
-    // Upload: destination key = nav_prefix + local filename, target/bucket
-    // from the frozen S3ObjectRef. entry.name is never consulted for S3 identity.
-    #[test]
-    fn upload_spec_preserves_frozen_s3_ref_key() {
-        let s3_ref = arx::vfs::s3::S3ObjectRef {
-            target: "tgt".into(),
-            bucket: "bk".into(),
-            key: "deep/existing/key".into(),
-        };
-        let s3_listed = ListedEntry {
+    fn local_row(name: &str, kind: EntryKind) -> ListedEntry {
+        ListedEntry {
             entry: Entry {
-                name: "display-name".into(), // must NOT become the S3 key
-                kind: EntryKind::File,
-                size: Some(42),
-                modified_unix_ms: Some(1),
-            },
-            identity: EntryIdentity::S3Object(s3_ref.clone()),
-        };
-        let local_listed = ListedEntry {
-            entry: Entry {
-                name: "local.txt".into(),
-                kind: EntryKind::File,
-                size: Some(10),
-                modified_unix_ms: Some(2),
+                name: name.into(),
+                kind,
+                size: Some(1),
+                modified_unix_ms: None,
             },
             identity: EntryIdentity::Other,
-        };
-        let spec = build_s3_copy_spec(
-            ProviderId::Local,
-            &s3_listed,
-            Some(&local_listed),
-            "prefix",
-            &PathBuf::from("/local/src"),
-        )
-        .unwrap();
-        let S3TransferSpec::UploadOne {
-            local_source,
-            destination,
-        } = spec
-        else {
-            panic!("expected UploadOne");
-        };
-        assert_eq!(local_source, PathBuf::from("/local/src/local.txt"));
-        assert_eq!(destination.key, "prefix/local.txt");
-        assert_eq!(destination.target, "tgt");
-        assert_eq!(destination.bucket, "bk");
-        assert_eq!(
-            destination,
-            arx::transfer::s3_upload_destination_ref("tgt", "bk", "prefix", "local.txt").unwrap()
+        }
+    }
+
+    // The destination comes from the S3 pane's folder, not from an object in it.
+    #[test]
+    fn uploads_go_into_the_open_s3_folder() {
+        let registry = ProviderRegistry::new();
+        registry.register_s3_targets(
+            &arx::config::parse_config(
+                "[[s3.targets]]\nid = \"bound\"\nname = \"B\"\nbucket = \"bk\"\n\
+                 [[s3.targets]]\nid = \"account\"\nname = \"A\"\n",
+            )
+            .unwrap()
+            .s3
+            .targets,
         );
+        let rows = [
+            local_row("a.txt", EntryKind::File),
+            local_row("b.txt", EntryKind::File),
+            local_row("sub", EntryKind::Directory),
+        ];
+        let rows: Vec<&ListedEntry> = rows.iter().collect();
+        let build = |target: &str, bucket: Option<&str>, prefix: &str, names: &[&str]| {
+            build_s3_upload_specs(
+                &registry,
+                &Location::S3 {
+                    target: target.into(),
+                    bucket: bucket.map(Into::into),
+                    prefix: prefix.into(),
+                },
+                &PathBuf::from("/src"),
+                &names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+                &rows,
+            )
+        };
+        let upload = |name: &str, target: &str, key: &str| S3TransferSpec::UploadOne {
+            local_source: PathBuf::from("/src").join(name),
+            destination: arx::vfs::s3::S3ObjectRef {
+                target: target.into(),
+                bucket: "bk".into(),
+                key: key.into(),
+            },
+        };
+        assert_eq!(
+            build("account", Some("bk"), "p", &["a.txt", "b.txt"]).unwrap(),
+            [
+                upload("a.txt", "account", "p/a.txt"),
+                upload("b.txt", "account", "p/b.txt")
+            ]
+        );
+        assert_eq!(
+            build("bound", None, "", &["a.txt"]).unwrap(),
+            [upload("a.txt", "bound", "a.txt")]
+        );
+        assert!(build("account", None, "", &["a.txt"]).is_err());
+        assert!(build("account", Some("bk"), "", &["a.txt", "sub"]).is_err());
+        assert!(build("account", Some("bk"), "", &["gone"]).is_err());
     }
 
     // Download: source is the frozen ref verbatim — key never reconstructed.
@@ -430,14 +459,7 @@ mod tests {
             },
             identity: EntryIdentity::S3Object(s3_ref.clone()),
         };
-        let spec = build_s3_copy_spec(
-            ProviderId::S3,
-            &s3_listed,
-            None,
-            "",
-            &PathBuf::from("/local/dst"),
-        )
-        .unwrap();
+        let spec = build_s3_download_spec(&s3_listed, &PathBuf::from("/local/dst")).unwrap();
         let S3TransferSpec::DownloadOne {
             source,
             local_destination,
@@ -512,13 +534,7 @@ mod tests {
         };
 
         assert_eq!(
-            build_s3_copy_spec(
-                ProviderId::S3,
-                &listed,
-                None,
-                "",
-                &PathBuf::from("/local/dst"),
-            ),
+            build_s3_download_spec(&listed, &PathBuf::from("/local/dst")),
             Err("Copy supports a single S3 object only".into())
         );
     }
@@ -564,7 +580,6 @@ mod tests {
             &Action::Copy,
             Some(&a.entry),
             Some(&a),
-            None,
             &[&a, &b],
             &sync,
         ));
@@ -615,7 +630,6 @@ mod tests {
             &Action::Move,
             Some(&source.entry),
             Some(&source),
-            None,
             &[&source],
             &sync,
         ));
@@ -659,7 +673,6 @@ mod tests {
         assert!(!handle_action(
             &mut state,
             &Action::Quit,
-            None,
             None,
             None,
             &[],

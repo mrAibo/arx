@@ -36,7 +36,6 @@ pub struct ActionContext {
     pub sync_details_ready: bool,
     pub sync_verification_diff_ready: bool,
     pub sync_return_preview_ready: bool,
-    pub right_location: Location,
     pub active_location: Location,
     /// #16: active-pane split facts (populated ONLY from state.active_pane()).
     pub split_open: bool,
@@ -118,7 +117,6 @@ impl ActionContext {
             sync_details_ready,
             sync_verification_diff_ready,
             sync_return_preview_ready,
-            right_location: state.right.location.clone(),
             active_location: state.active_pane().location.clone(),
             split_open: state.active_pane().split,
             split_ratio: state.active_pane().split_ratio,
@@ -495,15 +493,6 @@ pub(crate) fn default_action_availability(id: ActionId, ctx: &ActionContext) -> 
                 reason: "No current workspace preview is available to return to".into(),
             }
         }
-        ActionId::ToggleEmbeddedTerminal => {
-            if let Location::Local(_) = &ctx.right_location {
-                ActionAvailability::Available
-            } else {
-                ActionAvailability::Disabled {
-                    reason: "Embedded terminal requires a local right pane".into(),
-                }
-            }
-        }
         _ => ActionAvailability::Available,
     }
 }
@@ -559,7 +548,6 @@ mod tests {
             sync_details_ready: false,
             sync_verification_diff_ready: false,
             sync_return_preview_ready: false,
-            right_location: Location::Local(std::path::PathBuf::from("/")),
             active_location: Location::Local(std::path::PathBuf::from("/")),
             split_open: false,
             split_ratio: 50,

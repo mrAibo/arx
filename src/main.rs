@@ -87,6 +87,9 @@ async fn main() {
         },
         None => arx::config::load(),
     };
+    for warning in &config.warnings {
+        eprintln!("arx: {warning}");
+    }
 
     let keymap = match build_effective_keymap(&config) {
         Ok(keymap) => keymap,

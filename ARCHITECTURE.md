@@ -317,8 +317,7 @@ src/
 ├── vfs/                    # Local / SFTP / Archive / S3 / WebDAV providers
 ├── remote/                 # SSH host/config transport integration
 ├── process/                # process / Remote Edit / Effect service routing
-├── config.rs
-└── terminal.rs             # embedded PTY terminal
+└── config.rs
 ```
 
 ## Testing

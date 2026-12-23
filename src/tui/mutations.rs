@@ -210,11 +210,10 @@ pub(super) fn handle_action(
         }
         Action::ConfirmRemoteDelete => {
             if let Some(plan) = state.pending_webdav_delete.take() {
-                let Location::WebDav { target, .. } = state.active_pane().location.clone() else {
-                    state.message = Some("WebDAV delete context changed".into());
-                    return true;
-                };
-                let provider = match state.registry.webdav_provider_for_mutation(&target) {
+                let provider = match state
+                    .registry
+                    .webdav_provider_for_mutation(&plan.source.target)
+                {
                     Ok(provider) => provider,
                     Err(error) => {
                         state.message = Some(error.to_string());
@@ -222,7 +221,7 @@ pub(super) fn handle_action(
                     }
                 };
                 let pane = state.active;
-                let location = state.active_pane().location.clone();
+                let location = plan.location.clone();
                 let loader = pane_loader.clone();
                 let jobs = sync.jobs.clone();
                 let tx = sync.job_events.clone();
