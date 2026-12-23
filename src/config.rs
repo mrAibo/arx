@@ -5,7 +5,7 @@ use serde::Deserialize;
 // both reference these, so drift between them is impossible.
 use crate::transfer_queue::{DEFAULT_TRANSFER_CONCURRENCY, MAX_TRANSFER_CONCURRENCY};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ArxConfig {
     #[serde(default)]
     pub ui: UiConfig,
@@ -76,33 +76,11 @@ impl TransferConfig {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UiConfig {
-    #[serde(default = "default_theme")]
-    pub theme: String,
     #[serde(default)]
     pub show_hidden: bool,
     /// Editor command (overrides $EDITOR/$VISUAL). Example: "hx" or "nano".
     #[serde(default)]
     pub editor: Option<String>,
-}
-
-fn default_theme() -> String {
-    "dark".into()
-}
-
-impl Default for ArxConfig {
-    fn default() -> Self {
-        Self {
-            ui: UiConfig {
-                theme: default_theme(),
-                show_hidden: false,
-                editor: None,
-            },
-            s3: S3Config::default(),
-            webdav: WebDavConfig::default(),
-            transfer: TransferConfig::default(),
-            keybindings: Vec::new(),
-        }
-    }
 }
 
 pub fn load() -> ArxConfig {
@@ -366,6 +344,12 @@ pub(crate) fn sanitize_diag(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn config_with_the_removed_theme_key_still_loads() {
+        let cfg = parse_config("[ui]\ntheme = \"dark\"\nshow_hidden = true\n").unwrap();
+        assert!(cfg.ui.show_hidden);
+    }
 
     #[test]
     fn r214_explicit_path_control_chars_are_sanitized_in_error() {

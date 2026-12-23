@@ -32,7 +32,7 @@ When ARX runs inside SSH, the established session environment is authoritative. 
 
 ## Install v0.25.1
 
-Published binaries and packages live under **GitHub Releases**. The tracked `bin/arx` mirrors the validated Linux x86_64 release binary for repository-local use.
+Published binaries and packages live under **GitHub Releases**.
 
 Download your preferred artifact and `SHA256SUMS` from the [v0.25.1 release](https://github.com/mrAibo/arx/releases/tag/v0.25.1).
 
@@ -208,6 +208,7 @@ Multiple selected current sibling roots can be copied as one queued job in both 
 | Ctrl+P | Command Center |
 | Ctrl+J | Jobs |
 | Ctrl+Y | Transfer Center |
+| Ctrl+S | Save both pane locations; reopen them with `arx --restore` |
 | Alt+U | Storage Inspector — Local usage or S3 object/bucket/prefix inspection |
 | Alt+D | Filesystems |
 | Ctrl+X T | Embedded Terminal |

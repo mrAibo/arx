@@ -97,12 +97,23 @@ use overlays::{
 };
 use runtime::{RuntimeEvent, SyncLaunchResponse, SyncUiRuntime, TuiRuntime};
 
-pub async fn run(config: arx::config::ArxConfig, keymap: arx::input::Keymap) -> io::Result<()> {
+pub async fn run(
+    config: arx::config::ArxConfig,
+    keymap: arx::input::Keymap,
+    workspace: Option<crate::workspace::Workspace>,
+) -> io::Result<()> {
     let mut terminal_session = TuiTerminalSession::enter()?;
     let stdout = io::stdout();
     let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout))?;
 
-    let result = event_loop(&mut terminal, &mut terminal_session, config, keymap).await;
+    let result = event_loop(
+        &mut terminal,
+        &mut terminal_session,
+        config,
+        keymap,
+        workspace,
+    )
+    .await;
     let restore_result = terminal_session.restore();
     match (result, restore_result) {
         (Err(error), _) => Err(error),
@@ -121,6 +132,7 @@ async fn event_loop(
     terminal_session: &mut TuiTerminalSession,
     config: arx::config::ArxConfig,
     keymap: arx::input::Keymap,
+    workspace: Option<crate::workspace::Workspace>,
 ) -> io::Result<()> {
     let editor = DesktopService::resolve_editor(config.ui.editor.as_deref());
     let mut state = AppState {
@@ -128,6 +140,9 @@ async fn event_loop(
         menu: AppState::load_menu(),
         ..AppState::default()
     };
+    if let Some(workspace) = workspace {
+        workspace.apply(&mut state);
+    }
     state.reload_ssh_hosts();
     let mut runtime = TuiRuntime::new(&mut state, &config);
     let mut mouse_ui = MouseUiState::default();

@@ -1414,7 +1414,7 @@ pub fn validate_child_name(name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Location {
     Local(PathBuf),
     Sftp {

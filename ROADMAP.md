@@ -20,7 +20,7 @@ v0.25.1 is a usability and reliability patch over v0.25.0. It keeps the Linux x8
 - terminal-portable ASCII file and status markers;
 - concise fatal TUI error reporting with exit status 1.
 
-Release workflow `33273698175` validated and published the tar.gz, DEB, RPM, and `SHA256SUMS` from one ELF. The tracked `bin/arx` is byte-identical to that published ELF.
+Release workflow `33273698175` validated and published the tar.gz, DEB, RPM, and `SHA256SUMS` from one ELF.
 
 ## CURRENT PRODUCT TRUTH
 
@@ -38,7 +38,7 @@ Release workflow `33273698175` validated and published the tar.gz, DEB, RPM, and
 - **WebDAV interoperability:** Apache mod_dav, Nextcloud 34.0.2-apache, and ownCloud 11.0.0 physically accepted through Basic auth.
 - **WebDAV Local↔remote recursive operations:** recursive WebDAV→Local download, Local→WebDAV upload, safe bounded recursive delete foundation, and one-job multi-root Local↔WebDAV F5 Copy.
 - **Released v0.25.0 WebDAV transaction surface:** one-root recursive same/cross-target WebDAV→WebDAV Copy; multi-root recursive WebDAV Delete; one-root verified same/cross-target WebDAV→WebDAV Move through copy → verify → frozen-source delete.
-- **Distribution:** GitHub Releases is the publication path; Linux x86_64 ships tar.gz, DEB, RPM, and one `SHA256SUMS`, all produced from one validated ELF. Tracked `bin/arx` is a repository-local mirror, not a second publication authority.
+- **Distribution:** GitHub Releases is the publication path; Linux x86_64 ships tar.gz, DEB, RPM, and one `SHA256SUMS`, all produced from one validated ELF. No binary is tracked in git.
 - **Extension surface:** `arx.menu` remains the supported lightweight extension mechanism; there is no embedded Lua/WASM/native plugin runtime.
 
 ## FROZEN ARCHITECTURE

@@ -1149,7 +1149,10 @@ pub(super) async fn handle_event(
                 // Ctrl+S: save workspace
                 browser_input::BrowserRoute::SaveWorkspace => {
                     match crate::workspace::save_workspace(state) {
-                        Ok(()) => state.message = Some("Workspace saved".into()),
+                        Ok(()) => {
+                            state.message =
+                                Some("Workspace saved; reopen it with: arx --restore".into())
+                        }
                         Err(e) => state.message = Some(format!("Save failed: {e}")),
                     }
                 }

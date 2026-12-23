@@ -91,7 +91,7 @@ Every statement below is tagged with one of:
 
 ## 8. ARX target / config / auth model
 
-- **[ARX CURRENT FACT]** Current `ArxConfig` (`src/config.rs`) holds **only** `ui` (theme/show_hidden/editor). There is **no** host or S3 inventory yet. SFTP hosts are configured externally via OpenSSH `~/.ssh/config` (`src/remote/ssh_config.rs`), not in `arx.toml`.
+- **[ARX CURRENT FACT]** Current `ArxConfig` (`src/config.rs`) holds **only** `ui` (show_hidden/editor). There is **no** host or S3 inventory yet. SFTP hosts are configured externally via OpenSSH `~/.ssh/config` (`src/remote/ssh_config.rs`), not in `arx.toml`.
 - **[ARX DESIGN DECISION]** Add a new optional `[[s3.targets]]` table to `arx.toml` for S3 inventory (identifiers/config only — **no secrets**):
 
 ```toml

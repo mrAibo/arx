@@ -195,6 +195,7 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled("Tabs", Style::default().fg(Color::Cyan))),
         Line::from("  Ctrl+T         New tab"),
+        Line::from("  Ctrl+S         Save both panes (reopen: arx --restore)"),
         Line::from("  Ctrl+W         Close tab"),
         Line::from("  Ctrl+←/→       Previous / next tab"),
         Line::from("  Alt+1 … 9      Switch to tab N"),
@@ -450,7 +451,8 @@ mod tests {
 
     fn help_text_for(keymap: &arx::input::Keymap) -> String {
         use ratatui::{Terminal, backend::TestBackend};
-        let backend = TestBackend::new(120, 80);
+        // Tall enough for the whole help, which otherwise scrolls.
+        let backend = TestBackend::new(120, 200);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut state = AppState::default();
         terminal
