@@ -416,6 +416,17 @@ static REGISTRATIONS: &[Registration] = &[
         policy: AvailabilityPolicy::Default,
     },
     Registration {
+        action: Action::SshLogin,
+        meta: ActionMeta {
+            id: ActionId::SshLogin,
+            label: "SSH login with password",
+            description: "let ssh ask for the password or a new host key of this server",
+            category: ActionCategory::Navigation,
+            destructive: false,
+        },
+        policy: AvailabilityPolicy::Always,
+    },
+    Registration {
         action: Action::OpenTrash,
         meta: ActionMeta {
             id: ActionId::OpenTrash,
@@ -710,6 +721,7 @@ impl ActionId {
             ActionId::OpenHelp => "open_help",
             ActionId::OpenHotlist => "open_hotlist",
             ActionId::OpenTrash => "open_trash",
+            ActionId::SshLogin => "ssh_login",
             ActionId::SearchContents => "search_contents",
             ActionId::OpenInFileManager => "open_in_file_manager",
             ActionId::BeginSymlink => "begin_symlink",
@@ -776,6 +788,7 @@ impl std::str::FromStr for ActionId {
             "open_help" => Ok(ActionId::OpenHelp),
             "open_hotlist" => Ok(ActionId::OpenHotlist),
             "open_trash" => Ok(ActionId::OpenTrash),
+            "ssh_login" => Ok(ActionId::SshLogin),
             "search_contents" => Ok(ActionId::SearchContents),
             "open_in_file_manager" => Ok(ActionId::OpenInFileManager),
             "begin_symlink" => Ok(ActionId::BeginSymlink),

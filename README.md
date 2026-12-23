@@ -123,6 +123,7 @@ arx
 | Shift+F6 | Rename |
 | Ctrl+U | Swap panes |
 | Alt+F | Find text in all files below the active local folder; Enter shows the file |
+| Alt+L | Log in to an SSH server that needs a password, passphrase or one-time code. `ssh` itself asks; ARX never sees or stores the secret |
 | Alt+X | Trash: list deleted local files; Enter puts one back |
 | Ctrl+X C / L / O / S | chmod / hardlink / chown / symlink |
 | Ctrl+\\ | Toggle split pane |

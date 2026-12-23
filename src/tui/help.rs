@@ -213,6 +213,10 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
             k(ActionId::SearchContents)
         )),
         Line::from(format!(
+            "  {}SSH login with password",
+            k(ActionId::SshLogin)
+        )),
+        Line::from(format!(
             "  {}Trash: put a file back",
             k(ActionId::OpenTrash)
         )),

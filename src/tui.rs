@@ -115,6 +115,7 @@ pub async fn run(
     )
     .await;
     let restore_result = terminal_session.restore();
+    arx::remote::login::close_logins();
     match (result, restore_result) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(error),
@@ -1692,6 +1693,36 @@ async fn open_shell(
     Ok(())
 }
 
+/// Hand the screen to ssh so it can ask for a password, then open the server.
+async fn ssh_login(
+    state: &mut AppState,
+    terminal_session: &mut TuiTerminalSession,
+    pane_loader: &PaneLoader,
+) -> io::Result<()> {
+    let failed = state.pane_load_errors.get(&state.active);
+    let target = failed.map(|error| error.attempted.clone());
+    let target = target.unwrap_or_else(|| state.active_pane().location.clone());
+    let Location::Sftp { host, .. } = &target else {
+        state.message = Some("Open an SSH server first (F9), then log in".into());
+        return Ok(());
+    };
+    let result = terminal_session
+        .suspend_while(|| arx::remote::login::login(host))
+        .await?;
+    state.message = Some(match &result {
+        Ok(true) => format!("Logged in to {host}"),
+        Ok(false) => format!("Not logged in to {host}"),
+        Err(error) => format!("SSH login failed: {error}"),
+    });
+    if matches!(result, Ok(true)) {
+        let purpose = PaneLoadPurpose::Navigate {
+            remember_current: true,
+        };
+        schedule_pane_navigation(pane_loader, state, state.active, target, purpose);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_ui_action(
     state: &mut AppState,
@@ -1710,6 +1741,9 @@ async fn dispatch_ui_action(
 ) -> io::Result<()> {
     if action == Action::OpenShell {
         return open_shell(state, terminal_session, pane_loader).await;
+    }
+    if action == Action::SshLogin {
+        return ssh_login(state, terminal_session, pane_loader).await;
     }
     // Exact ListedEntry identity is frozen before feature dispatch so S3
     // inspection never reconstructs remote identity from presentation names.

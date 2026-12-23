@@ -997,7 +997,14 @@ async fn run_rsync(
     let mut command = tokio::process::Command::new("rsync");
     if std::env::var_os("RSYNC_RSH").is_none() {
         // ssh must report a missing key instead of prompting behind the TUI.
-        command.env("RSYNC_RSH", "ssh -oBatchMode=yes");
+        let mut ssh = "ssh -oBatchMode=yes".to_string();
+        for arg in alias
+            .map(crate::remote::login::session_args)
+            .unwrap_or_default()
+        {
+            ssh = format!("{ssh} {arg}");
+        }
+        command.env("RSYNC_RSH", ssh);
     }
     let mut child = command
         .args(args)

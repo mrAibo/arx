@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 pub mod hosts_config;
+pub mod login;
 pub mod openssh_sftp;
 pub mod ssh_config;
 pub mod ssh_config_manager;
