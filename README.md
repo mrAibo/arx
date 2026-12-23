@@ -4,7 +4,7 @@ Terminal commander for local ↔ remote workspaces on Linux.
 
 ![ARX Remote Workspace — Compare, Preview, Sync, Verify](docs/assets/remote-workspace-update.gif)
 
-**Current release: [v0.25.1](https://github.com/mrAibo/arx/releases/tag/v0.25.1)**
+**Current release: [v0.26.0](https://github.com/mrAibo/arx/releases/tag/v0.26.0)**
 
 Linux x86_64 · Rust MSRV 1.88 · MIT
 
@@ -22,7 +22,7 @@ Compare before touching anything. Preview the exact consequences. Execute. Verif
 
 Published **v0.25.0** adds the accepted WebDAV transaction surface from [#275](https://github.com/mrAibo/arx/issues/275) / [#276](https://github.com/mrAibo/arx/pull/276), [#277](https://github.com/mrAibo/arx/issues/277) / [#278](https://github.com/mrAibo/arx/pull/278), and [#279](https://github.com/mrAibo/arx/issues/279) / [#280](https://github.com/mrAibo/arx/pull/280): recursive same-target/cross-target WebDAV Copy to a new root, multi-root recursive WebDAV Delete, and verified WebDAV → WebDAV Move through copy → verify → frozen-source delete semantics.
 
-**v0.25.1 retains the v0.25.0 WebDAV transaction surface** and adds bounded archive preview/extraction plus terminal UX and error-reporting fixes. The same singular `ProviderRegistry`, Transfer Queue / Job lifecycle, retry/recovery authority, and provider-native identity model remain authoritative.
+**v0.26.0 is a reliability release**: safer local file operations, SSH hosts managed inside ARX, visible transfer errors, and S3 uploads into any folder. See the [release notes](docs/releases/v0.26.0.md). It keeps the v0.25 WebDAV and archive features. The same singular `ProviderRegistry`, Transfer Queue / Job lifecycle, retry/recovery authority, and provider-native identity model remain authoritative.
 
 ## Platform support
 
@@ -30,11 +30,11 @@ ARX is intentionally a **Linux application**. The published release target is **
 
 When ARX runs inside SSH, the established session environment is authoritative. ARX preserves an existing `DISPLAY` but never invents one; X11 forwarding must already be provided by the SSH client/session.
 
-## Install v0.25.1
+## Install v0.26.0
 
 Published binaries and packages live under **GitHub Releases**.
 
-Download your preferred artifact and `SHA256SUMS` from the [v0.25.1 release](https://github.com/mrAibo/arx/releases/tag/v0.25.1).
+Download your preferred artifact and `SHA256SUMS` from the [v0.26.0 release](https://github.com/mrAibo/arx/releases/tag/v0.26.0).
 
 Verify downloaded artifacts:
 
@@ -45,27 +45,27 @@ sha256sum --ignore-missing -c SHA256SUMS
 ### Debian / Ubuntu
 
 ```bash
-sudo apt install ./arx_0.25.1_amd64.deb
+sudo apt install ./arx_0.26.0_amd64.deb
 ```
 
 ### Fedora / RHEL family
 
 ```bash
-sudo dnf install ./arx-0.25.1-1.x86_64.rpm
+sudo dnf install ./arx-0.26.0-1.x86_64.rpm
 ```
 
 ### Portable tarball
 
 ```bash
-tar xzf arx-v0.25.1-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 arx-v0.25.1-x86_64-unknown-linux-gnu/arx /usr/local/bin/arx
+tar xzf arx-v0.26.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 arx-v0.26.0-x86_64-unknown-linux-gnu/arx /usr/local/bin/arx
 arx --version
 ```
 
 Expected output:
 
 ```text
-arx 0.25.1
+arx 0.26.0
 ```
 
 Release bundles include the MIT license and generated third-party license notices. Native packages install documentation under `/usr/share/doc/arx`.
@@ -303,7 +303,7 @@ Provider behavior changes additionally require the relevant physical acceptance 
 - [ROADMAP.md](ROADMAP.md) — current product truth and future roadmap
 - [ARCHITECTURE.md](ARCHITECTURE.md) — architecture contracts and authority boundaries
 - [docs/DEVELOPMENT_HANDOFF.md](docs/DEVELOPMENT_HANDOFF.md) — continuation rules for development sessions
-- [docs/releases/v0.25.0.md](docs/releases/v0.25.0.md) — v0.25.0 release notes
+- [docs/releases/v0.26.0.md](docs/releases/v0.26.0.md) — v0.26.0 release notes
 - [GitHub Releases](https://github.com/mrAibo/arx/releases) — published binaries and checksums
 
 ## License
