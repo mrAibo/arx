@@ -22,6 +22,19 @@ v0.25.1 is a usability and reliability patch over v0.25.0. It keeps the Linux x8
 
 Release workflow `33273698175` validated and published the tar.gz, DEB, RPM, and `SHA256SUMS` from one ELF.
 
+## NEXT — v0.26.0 release candidate
+
+v0.26.0 is a reliability release over v0.25.1. It keeps the Linux x86_64 target, Rust 1.88 MSRV, and existing provider/runtime authorities:
+
+- file operations act in the right directory and never replace a file silently;
+- SSH hosts from `hosts.toml` and `~/.ssh/config` in one list, with ssh's own errors;
+- rsync progress and failure causes, and a question before quitting with running jobs;
+- S3 upload of selected files into the open folder; unknown config keys are reported;
+- full-screen shell instead of the embedded terminal; `arx --restore`;
+- navigation keys, patterns, and background Git status, disk usage and checksums.
+
+Publication is not claimed until the immutable tag and GitHub Release are verified.
+
 ## CURRENT PRODUCT TRUTH
 
 - **Local / SFTP:** browsing, transactional copy, bounded preview, SFTP conflict-safe text Remote Edit, OpenSSH-backed host/session behavior.
@@ -184,7 +197,7 @@ The inspector remains deliberately read-only:
 
 Real MinIO acceptance exercises `tests/s3_inspector_minio.rs`. AWS S3 remains the supported product path. Cloudflare R2 / Wasabi remain best-effort/unverified.
 
-## NEXT DECISION AFTER v0.25.1
+## NEXT DECISION AFTER v0.26.0
 
 Do not infer a next feature automatically. Choose the next user-visible slice from fresh evidence rather than extending provider surfaces speculatively.
 
@@ -199,6 +212,10 @@ Evidence-driven candidates include:
 Native Windows support remains out of scope. Windows SSH clients may interoperate with ARX running on Linux; that does not change the Linux-only product policy.
 
 ## RELEASE HISTORY
+
+### v0.26.0 — release candidate
+
+See [docs/releases/v0.26.0.md](docs/releases/v0.26.0.md). Publication is not claimed until the immutable tag and GitHub Release are verified.
 
 ### v0.25.1 — 2026-08-29
 
