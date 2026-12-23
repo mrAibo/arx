@@ -155,8 +155,19 @@ fn build_s3_specs(
         (Location::Local(dir), Location::S3 { .. }) => {
             build_s3_upload_specs(registry, destination, dir, names, active_listed)
         }
-        (Location::S3 { .. }, _) => Err("S3 download requires a Local destination".into()),
-        (_, Location::S3 { .. }) => Err("S3 upload requires a Local source".into()),
+        // The executor puts the bare name into its temporary folder.
+        (Location::S3 { .. }, Location::Sftp { .. }) => {
+            s3_rows(selected, focused_listed, active_listed)?
+                .into_iter()
+                .map(|row| build_s3_download_spec(row, "".as_ref()))
+                .collect()
+        }
+        (Location::Sftp { .. }, Location::S3 { .. }) => {
+            build_s3_upload_specs(registry, destination, "".as_ref(), names, active_listed)
+        }
+        (Location::S3 { .. }, _) | (_, Location::S3 { .. }) => {
+            Err("S3 copies to and from local folders and SSH servers only".into())
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -314,6 +325,15 @@ pub(super) fn handle_action(
             let mut executors =
                 arx::transfer::probe::local_executors(arx::transfer::probe::detect_local_tools());
             executors.s3 = !s3_specs.is_empty();
+            let folder = |spec: &arx::transfer::S3TransferSpec| {
+                use arx::transfer::S3TransferSpec::{DownloadTree, UploadTree};
+                matches!(spec, UploadTree { .. } | DownloadTree { .. })
+            };
+            let over_ssh = src_provider == ProviderId::Sftp || dst_provider == ProviderId::Sftp;
+            if over_ssh && !executors.rsync && s3_specs.iter().any(folder) {
+                state.message = Some("Copying folders over SSH needs rsync".into());
+                return true;
+            }
             if webdav_spec.is_some() {
                 executors.webdav = true;
             }

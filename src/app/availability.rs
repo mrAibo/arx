@@ -164,6 +164,8 @@ fn copy_pair_supported(active: ProviderId, passive: ProviderId) -> bool {
             | (ProviderId::Sftp, ProviderId::Local)
             | (ProviderId::S3, ProviderId::Local)
             | (ProviderId::Local, ProviderId::S3)
+            | (ProviderId::S3, ProviderId::Sftp)
+            | (ProviderId::Sftp, ProviderId::S3)
             | (ProviderId::WebDAV, ProviderId::Local)
             | (ProviderId::Local, ProviderId::WebDAV)
             | (ProviderId::Archive, ProviderId::Local)

@@ -397,7 +397,7 @@ impl TransferPlanner {
         )
     }
 
-    /// Local<->S3 `Copy` and `Move` are the S3 shapes the planner supports.
+    /// Local<->S3 `Copy` and `Move` and SFTP<->S3 `Copy` are supported.
     /// `Synchronize` needs destructive-diff support, which S3 does not have.
     fn is_s3_pair(request: &TransferRequest) -> bool {
         request.intent != TransferIntent::Synchronize
@@ -405,6 +405,11 @@ impl TransferPlanner {
                 (request.source_provider, request.destination_provider),
                 (ProviderId::Local, ProviderId::S3) | (ProviderId::S3, ProviderId::Local)
             )
+            || request.intent == TransferIntent::Copy
+                && matches!(
+                    (request.source_provider, request.destination_provider),
+                    (ProviderId::Sftp, ProviderId::S3) | (ProviderId::S3, ProviderId::Sftp)
+                )
     }
 
     /// WebDAV supports the existing Local<->WebDAV Copy shapes, exact
@@ -1223,11 +1228,9 @@ mod tests {
     }
 
     #[test]
-    fn s3_pairs_other_than_local_are_unsupported() {
+    fn s3_to_s3_and_archives_are_unsupported() {
         for (source, destination) in [
             (ProviderId::S3, ProviderId::S3),
-            (ProviderId::S3, ProviderId::Sftp),
-            (ProviderId::Sftp, ProviderId::S3),
             (ProviderId::Archive, ProviderId::S3),
             (ProviderId::S3, ProviderId::Archive),
         ] {
@@ -1241,6 +1244,24 @@ mod tests {
                 ),
                 &format!("{source:?}->{destination:?} copy"),
             );
+        }
+    }
+
+    #[test]
+    fn s3_and_sftp_copy_but_do_not_move() {
+        for (source, destination, spec) in [
+            (ProviderId::Sftp, ProviderId::S3, upload_spec()),
+            (ProviderId::S3, ProviderId::Sftp, download_spec()),
+        ] {
+            let request =
+                |intent| s3_request(source, destination, intent, true, Some(spec.clone()));
+            assert_eq!(
+                TransferPlanner::plan(request(TransferIntent::Copy))
+                    .unwrap()
+                    .method,
+                TransferMethod::S3
+            );
+            assert_unsupported(request(TransferIntent::Move), "S3/SFTP move");
         }
     }
 
