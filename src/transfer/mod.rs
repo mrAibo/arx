@@ -8,6 +8,7 @@ pub mod sftp_copy;
 pub(crate) mod move_source;
 pub mod s3_download;
 pub mod s3_multipart;
+pub(crate) mod s3_resume;
 pub(crate) mod s3_tree;
 pub mod s3_upload;
 pub mod webdav_batch;

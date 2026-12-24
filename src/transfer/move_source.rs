@@ -6,15 +6,15 @@
 
 use crate::transfer::S3TransferSpec;
 use crate::transfer::executor::TransferExecutionError;
+use crate::transfer::s3_resume::{Stamp, stamp};
 use crate::vfs::s3::{S3ObjectInfo, S3PrefixRef, S3Provider};
 use crate::vfs::{EntryKind, VfsProvider};
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Path, whether it is a folder, and everything that changes with a write.
-type LocalItem = (PathBuf, bool, [i64; 7]);
+type LocalItem = (PathBuf, bool, Stamp);
 
 pub(crate) enum MoveSource {
     /// Parents before their children.
@@ -47,16 +47,7 @@ fn record_local(root: &Path) -> io::Result<Vec<LocalItem>> {
             children.sort();
             pending.extend(children);
         }
-        let stamp = [
-            meta.dev() as i64,
-            meta.ino() as i64,
-            meta.len() as i64,
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        ];
-        items.push((path, meta.is_dir(), stamp));
+        items.push((path, meta.is_dir(), stamp(&meta)));
     }
     Ok(items)
 }

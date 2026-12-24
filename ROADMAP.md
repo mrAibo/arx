@@ -34,8 +34,11 @@ Release workflow `51350416568` validated and published the tar.gz, DEB, RPM, and
 - **Typed local Quick Actions:** SHA-256, Touch, Compress-to-tar.gz plus mkdir/chmod/symlink surface.
 - **Archives:** nested archive browsing, bounded exact-member F3 preview, and safe one-focused-regular-member Archive → Local F5 extraction. Archive editing and archive mutation remain unsupported.
 - **S3:** AWS S3 + MinIO supported paths; Moto emulated; exact object and bounded bucket/prefix inspector shipped in v0.23.0; Cloudflare R2 / Wasabi remain unverified best-effort targets.
-- **S3 folders (merged after v0.26.0, not released yet):** F5 copies selected files and whole folders Local↔S3, one job per item; an existing destination is refused, and a failed or cancelled folder copy leaves nothing behind. F8 deletes whole S3 folders after counting them.
+- **S3 folders (merged after v0.26.0, not released yet):** F5 copies selected files and whole folders Local↔S3, one job per item; an existing destination is refused and a cancelled copy leaves nothing behind. Folders move four files at a time. A copy that broke off keeps its finished part, and the same copy started again continues it. F8 deletes whole S3 folders after counting them.
 - **Move between places (merged after v0.26.0, not released yet):** F6 moves Local↔SFTP and Local↔S3 by copy, check, delete. The original is kept when it changed meanwhile.
+- **S3↔SFTP copy (not released yet):** F5 goes through a private temporary folder on this computer. No resume and no F6 between the two.
+- **Trash and text search (not released yet):** `Alt+X` lists and restores deleted Local files; `Alt+F` finds text inside Local files.
+- **SSH password login (not released yet):** `Alt+L` lets OpenSSH ask in the terminal and reuses that connection until ARX closes.
 - **WebDAV interoperability:** Apache mod_dav, Nextcloud 34.0.2-apache, and ownCloud 11.0.0 physically accepted through Basic auth.
 - **WebDAV Local↔remote recursive operations:** recursive WebDAV→Local download, Local→WebDAV upload, safe bounded recursive delete foundation, and one-job multi-root Local↔WebDAV F5 Copy.
 - **Released v0.25.0 WebDAV transaction surface:** one-root recursive same/cross-target WebDAV→WebDAV Copy; multi-root recursive WebDAV Delete; one-root verified same/cross-target WebDAV→WebDAV Move through copy → verify → frozen-source delete.

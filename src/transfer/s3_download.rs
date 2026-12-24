@@ -2,8 +2,9 @@
 //!
 //! Invariants (enforced by the implementer, not here):
 //! - exact `S3ObjectRef` bucket/key authority; no name-based reconstruction
-//! - GetObject full transfer (no Range), streamed in chunks; never collect the
-//!   whole object into RAM
+//! - streamed in chunks; never collect the whole object into RAM
+//! - a broken connection keeps the staged file; the next try asks for the rest
+//!   with Range + If-Match, so two versions are never mixed
 //! - staged file in the destination directory, atomic rename to final
 //! - fsync + collision-safe staging; leftover artifacts reported truthfully
 //! - cancellation truth: staged file removed, never a partial final path
@@ -12,15 +13,14 @@
 use crate::transfer::S3TransferSpec;
 use crate::transfer::executor::TransferExecutionError;
 use crate::transfer::integrity::ObjectIntegrity;
+use crate::transfer::s3_resume;
 use crate::transfer_queue::TypedTransferProgress;
-use crate::vfs::s3::S3Provider;
+use crate::vfs::s3::{S3ObjectRef, S3Provider};
 use crate::vfs::validate_child_name;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::fs::OpenOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Result of a download: bytes physically written to the final path.
@@ -97,118 +97,123 @@ pub(crate) async fn download_one(
         .into());
     }
 
-    // 4. Prepare staged file path: `.<final-name>.arx-part-<unique-id>` in same directory
-    let token = operation_token();
-    let staged_name = format!(".{}.arx-part-{}", file_name, token);
-    let staged_path = parent_dir.join(&staged_name);
+    let taken = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("destination '{}' exists", local_destination.display()),
+        )
+    };
+    if tokio::fs::symlink_metadata(local_destination).await.is_ok() {
+        return Err(taken().into());
+    }
 
-    // 5. Create staged file with collision-safe create_new
-    let mut staged_file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged_path)
+    // 4. Ask for the whole object. Its ETag names the unfinished file, so only
+    //    a file of exactly this version is ever continued.
+    let client = provider
+        .client()
         .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            return Err(TransferExecutionError::safe_to_retry(io::Error::new(
+        .map_err(TransferExecutionError::safe_to_retry)?;
+    let request = || client.get_object().bucket(&source.bucket).key(&source.key);
+    // Static label only: the SDK error can carry signed query or auth parts.
+    let refused =
+        || TransferExecutionError::safe_to_retry(io::Error::other("S3 GetObject download failed"));
+    let mut response = request().send().await.map_err(|_| refused())?;
+    let remote_size = response
+        .content_length()
+        .and_then(|value| u64::try_from(value).ok());
+    let remote_etag = response.e_tag().map(str::to_string);
+    let staged_path = parent_dir.join(staged_name(file_name, source, remote_etag.as_deref()));
+    let staged_file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&staged_path)
+        .and_then(|file| s3_resume::claim(&staged_path, &file).map(|()| file))
+        .map_err(|e| {
+            io::Error::new(
                 e.kind(),
-                format!(
-                    "failed to create staged file '{}': {}",
-                    staged_path.display(),
-                    e
-                ),
-            )));
-        }
-    };
-
-    // 6. Get AWS client (lazy init, shared with listing path)
-    let client = match provider.client().await {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = remove_staged(&staged_path).await;
-            return Err(cleanup_then_safe(&staged_path, e).await);
-        }
-    };
-
-    // 7. GetObject full transfer (NO Range)
-    let get_obj = client
-        .get_object()
-        .bucket(&source.bucket)
-        .key(&source.key)
-        .send()
-        .await;
-
-    let (remote_size, remote_etag, mut body) = match get_obj {
-        Ok(out) => {
-            // Capture remote integrity evidence BEFORE streaming the body:
-            // content_length is the expected size for post-transfer verification;
-            // e_tag is recorded but not checked locally (cannot be recomputed
-            // without a full re-hash of the downloaded file).
-            let size = out
-                .content_length()
-                .and_then(|value| u64::try_from(value).ok());
-            let etag = out.e_tag().map(|s| s.to_string());
-            (size, etag, out.body.into_async_read())
-        }
-        Err(_) => {
-            let _ = remove_staged(&staged_path).await;
-            // ponytail: static label only — never interpolate the SDK error
-            // (signed query / key / auth fragments can leak through it).
-            return Err(cleanup_then_safe(
-                &staged_path,
-                io::Error::other("S3 GetObject download failed"),
+                format!("cannot use staged file '{}': {e}", staged_path.display()),
             )
-            .await);
+        })?;
+
+    // 5. Go on after the bytes that are already here.
+    let mut bytes_written = staged_file.metadata()?.len();
+    if bytes_written > 0 {
+        let mut rest = None;
+        if remote_size.is_some_and(|size| bytes_written < size)
+            && let Some(etag) = &remote_etag
+        {
+            let answer = request()
+                .range(format!("bytes={bytes_written}-"))
+                .if_match(etag)
+                .send()
+                .await
+                .map_err(|_| refused())?;
+            // A server that ignores ranges sends the whole object again.
+            rest = answer
+                .content_range()
+                .is_some_and(|range| range.starts_with(&format!("bytes {bytes_written}-")))
+                .then_some(answer);
         }
+        match rest {
+            Some(rest) => response = rest,
+            None if remote_etag.is_some() && remote_size == Some(bytes_written) => {
+                response.body = Default::default()
+            }
+            None => {
+                staged_file.set_len(0)?;
+                bytes_written = 0;
+            }
+        }
+        on_progress(TypedTransferProgress::Bytes {
+            completed: bytes_written,
+            total: remote_size,
+        });
+    }
+    let mut staged_file = tokio::fs::File::from_std(staged_file);
+    let mut body = response.body.into_async_read();
+
+    // 6. Stream chunks to the staged file. Only a broken connection leaves it
+    //    in place, for the next try.
+    let mut buf = vec![0u8; 64 * 1024];
+    let cancelled = || {
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!(
+                "download cancelled, staged file removed: {}",
+                staged_path.display()
+            ),
+        )
     };
-
-    // 8. Stream chunks to staged file; check cancellation between chunks
-    let mut bytes_written: u64 = 0;
-    let mut buf = vec![0u8; 64 * 1024]; // 64KB buffer
-
     loop {
-        // Cancellation check BEFORE each read
         if cancel.load(Ordering::Relaxed) {
-            let _ = remove_staged(&staged_path).await;
-            return Err(cleanup_then_safe(
-                &staged_path,
-                io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    format!(
-                        "download cancelled, staged file removed: {}",
-                        staged_path.display()
-                    ),
-                ),
-            )
-            .await);
+            return Err(cleanup_then_safe(&staged_path, cancelled()).await);
         }
 
         pause.checkpoint().await;
-        let n = match body.read(&mut buf).await {
-            Ok(0) => break, // EOF
+        let read = match body.read(&mut buf).await {
+            Ok(0) if remote_size.is_some_and(|size| bytes_written < size) => {
+                Err(io::ErrorKind::UnexpectedEof)
+            }
+            Ok(n) => Ok(n),
+            Err(error) => Err(error.kind()),
+        };
+        let n = match read {
+            Ok(0) => break,
             Ok(n) => n,
-            Err(e) => {
-                let _ = remove_staged(&staged_path).await;
-                // ponytail: preserve IO kind (cancellation/EOF semantics) but
-                // use a static label — the stream error can carry body-signing
-                // details we must not surface.
-                return Err(cleanup_then_safe(
-                    &staged_path,
-                    io::Error::new(e.kind(), "S3 download stream read failed"),
-                )
-                .await);
+            Err(kind) => {
+                // Static label: the stream error can carry signing details.
+                let error = io::Error::new(kind, "S3 download stream read failed");
+                if bytes_written == 0 || remote_etag.is_none() || cancel.load(Ordering::Relaxed) {
+                    return Err(cleanup_then_safe(&staged_path, error).await);
+                }
+                staged_file.sync_all().await?;
+                return Err(TransferExecutionError::safe_to_retry(error));
             }
         };
 
-        // Write chunk
         if let Err(e) = staged_file.write_all(&buf[..n]).await {
-            let _ = remove_staged(&staged_path).await;
-            return Err(cleanup_then_safe(
-                &staged_path,
-                io::Error::new(e.kind(), format!("write to staged file failed: {}", e)),
-            )
-            .await);
+            let error = io::Error::new(e.kind(), format!("write to staged file failed: {e}"));
+            return Err(cleanup_then_safe(&staged_path, error).await);
         }
         bytes_written += n as u64;
         on_progress(TypedTransferProgress::Bytes {
@@ -217,59 +222,24 @@ pub(crate) async fn download_one(
         });
     }
 
-    // 9. Flush and fsync staged file
-    if let Err(e) = staged_file.flush().await {
-        let _ = remove_staged(&staged_path).await;
-        return Err(cleanup_then_safe(
-            &staged_path,
-            io::Error::new(e.kind(), format!("flush staged file failed: {}", e)),
-        )
-        .await);
-    }
+    // 7. Everything must be on disk before the file gets its real name.
     if let Err(e) = staged_file.sync_all().await {
-        let _ = remove_staged(&staged_path).await;
-        return Err(cleanup_then_safe(
-            &staged_path,
-            io::Error::new(e.kind(), format!("fsync staged file failed: {}", e)),
-        )
-        .await);
+        let error = io::Error::new(e.kind(), format!("fsync staged file failed: {e}"));
+        return Err(cleanup_then_safe(&staged_path, error).await);
     }
-    drop(staged_file); // explicit close before rename
-
-    // 10. Post-download cancellation check
     if cancel.load(Ordering::Relaxed) {
-        let _ = remove_staged(&staged_path).await;
-        return Err(cleanup_then_safe(
-            &staged_path,
-            io::Error::new(
-                io::ErrorKind::Interrupted,
-                format!(
-                    "download cancelled after stream, staged file removed: {}",
-                    staged_path.display()
-                ),
-            ),
-        )
-        .await);
+        return Err(cleanup_then_safe(&staged_path, cancelled()).await);
     }
 
-    // 11. Fail closed if final path already exists (overwrite forbidden by default)
+    // 8. Never replace a file that appeared meanwhile.
     if local_destination.exists() {
-        // Note: we do NOT remove staged here — the caller/owner must decide
-        // what to do with the staged artifact. We return the factual path.
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!(
-                "destination '{}' exists; staged file at '{}'",
-                local_destination.display(),
-                staged_path.display()
-            ),
+            format!("{}; staged file at '{}'", taken(), staged_path.display()),
         )
         .into());
     }
-
-    // 12. Atomic rename staged -> final
     if let Err(e) = tokio::fs::rename(&staged_path, local_destination).await {
-        // Rename failed: staged file still exists at factual path
         return Err(io::Error::new(
             e.kind(),
             format!(
@@ -281,14 +251,11 @@ pub(crate) async fn download_one(
         .into());
     }
 
-    // 13. Post-transfer verification: the local final file size MUST match the
-    //     remote size. This runs ONLY on the success path — every partial /
-    //     cancelled / errored download returns earlier (staged file removed,
-    //     Err propagated), so a partial file is never reported as verified.
+    // 9. Runs only on the success path, so a partial file is never reported
+    //    as verified.
     verify_downloaded_object(local_destination, remote_size, bytes_written, remote_etag)
         .map_err(TransferExecutionError::from)?;
 
-    // 14. Success: return bytes physically written
     Ok(bytes_written)
 }
 
@@ -310,13 +277,18 @@ pub(crate) fn download_local_destination(spec: &S3TransferSpec) -> Option<PathBu
     }
 }
 
-/// Generate a unique token for staged file naming (nanoseconds since epoch).
-#[allow(dead_code)]
-fn operation_token() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
+/// Unfinished file next to the destination. The same version of the same object
+/// always gets the same name.
+/// shortcut: if the object changes in S3, the old unfinished file stays behind;
+/// clean up by prefix if that turns out to happen in practice.
+pub(crate) fn staged_name(file_name: &str, source: &S3ObjectRef, etag: Option<&str>) -> String {
+    let id = s3_resume::fingerprint(&[
+        &source.target,
+        &source.bucket,
+        &source.key,
+        etag.unwrap_or_default().trim_matches('"'),
+    ]);
+    format!(".{file_name}.arx-part-{id}")
 }
 
 /// Remove staged file; returns Ok(()) on success or if file doesn't exist.
@@ -364,21 +336,21 @@ fn verify_downloaded_object(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tempfile::tempdir;
 
-    // Test staged path naming collision safety: unique tokens produce distinct paths
     #[test]
-    fn staged_path_naming_collision_safety() {
-        let dir = PathBuf::from("/tmp");
-        let name = "test.txt";
-        let token1: u128 = 12345;
-        let token2: u128 = 67890;
-        let path1 = dir.join(format!(".{}.arx-part-{}", name, token1));
-        let path2 = dir.join(format!(".{}.arx-part-{}", name, token2));
-        assert_ne!(path1, path2);
+    fn staged_name_depends_on_the_object_version() {
+        let object = |key: &str| S3ObjectRef {
+            target: "t".into(),
+            bucket: "b".into(),
+            key: key.into(),
+        };
+        let name = |key, etag| staged_name("f", &object(key), etag);
+        assert_eq!(name("a/f", Some("\"1\"")), name("a/f", Some("1")));
+        assert_ne!(name("a/f", Some("1")), name("a/f", Some("2")));
+        assert_ne!(name("a/f", Some("1")), name("b/f", Some("1")));
     }
 
     // Test validate_child_name rejects traversal attempts

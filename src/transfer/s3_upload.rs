@@ -5,6 +5,8 @@
 //! - single PutObject for <= 64 MiB; multipart Create/UploadPart(sequential,
 //!   streaming)/Complete/Abort for > 64 MiB
 //! - SDK retries stay disabled by the client factory — no retry added here
+//! - a failed multipart upload with a log is kept and continued next time;
+//!   its parts are reused only while the local file is unchanged
 //! - cancellation truth: pre-create => clean Interrupted; post-create =>
 //!   Abort attempted, outcome classified truthfully
 //! - diagnostics are sanitized: no key, credentials, signed query, or auth header
@@ -18,7 +20,9 @@ use crate::transfer::S3TransferSpec;
 use crate::transfer::executor::TransferExecutionError;
 use crate::transfer::integrity::ObjectIntegrity;
 use crate::transfer::s3_multipart::{self};
+use crate::transfer::s3_resume::{ResumeLog, Stamp, stamp};
 use crate::transfer_queue::{RetryDisposition, TypedTransferProgress};
+use crate::transfer_retry::retry_backoff;
 use crate::vfs::S3ObjectRef;
 use crate::vfs::s3::S3Provider;
 
@@ -26,13 +30,18 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
 use aws_sdk_s3::primitives::{ByteStream, Length};
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::io::AsyncReadExt;
 
 /// Temporary single-put ceiling for the basic transfer pack. NOT an S3 service
 /// limit; objects above this use multipart. Documented policy constant.
 #[allow(dead_code)]
 pub const BASIC_TRANSFER_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+const MAX_PART_ATTEMPTS: u8 = 5;
+
+pub(crate) const CONTINUE_HINT: &str = "start the same copy again to continue";
 
 /// Explicit frozen overwrite policy. Basic user-facing transfer defaults to
 /// `Forbid`; `Confirmed` is only reachable through a separately wired explicit
@@ -149,6 +158,19 @@ pub(crate) async fn upload_one(
     cancel: Arc<AtomicBool>,
     on_progress: &mut impl FnMut(TypedTransferProgress),
 ) -> io::Result<UploadOutcome> {
+    upload_logged(provider, spec, policy, None, cancel, on_progress).await
+}
+
+/// Like [`upload_one`], but with a log a failed multipart upload stays on the
+/// server and the next call goes on with it. Without a log it is aborted.
+pub(crate) async fn upload_logged(
+    provider: &S3Provider,
+    spec: &S3TransferSpec,
+    policy: S3OverwritePolicy,
+    log: Option<&Mutex<ResumeLog>>,
+    cancel: Arc<AtomicBool>,
+    on_progress: &mut impl FnMut(TypedTransferProgress),
+) -> io::Result<UploadOutcome> {
     // 1. Extract the UploadOne payload.
     let (local_source, destination) = match spec {
         S3TransferSpec::UploadOne {
@@ -205,6 +227,21 @@ pub(crate) async fn upload_one(
     };
     match decide_overwrite(policy, state) {
         OverwriteVerdict::Put => {}
+        // An earlier try may have stored the object without ever hearing back.
+        OverwriteVerdict::Conflict
+            if log.is_some_and(|log| locked(log).started.contains(&destination.key)) =>
+        {
+            let Some(etag) = same_content(client, destination, local_source, &cancel).await? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "S3 object already exists with other content",
+                ));
+            };
+            if let Some(log) = log {
+                locked(log).finish(&destination.key, &etag, stamp(&meta))?;
+            }
+            return Ok(file_size);
+        }
         OverwriteVerdict::Conflict => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -242,7 +279,11 @@ pub(crate) async fn upload_one(
         }
     };
 
-    match strategy {
+    let source_stamp = stamp(&meta);
+    if let Some(log) = log {
+        locked(log).start(&destination.key)?;
+    }
+    let etag = match strategy {
         s3_multipart::UploadStrategy::SinglePut => {
             single_put(
                 client,
@@ -252,22 +293,71 @@ pub(crate) async fn upload_one(
                 file_size,
                 on_progress,
             )
-            .await
+            .await?
         }
         s3_multipart::UploadStrategy::Multipart(plan) => {
             multipart_upload(
                 local_source,
                 destination.clone(),
-                file_size,
                 plan,
+                source_stamp,
+                log,
                 client,
                 cancel,
                 provider,
                 on_progress,
             )
-            .await
+            .await?
+        }
+    };
+    if let Some(log) = log {
+        locked(log).finish(&destination.key, &etag, source_stamp)?;
+    }
+    Ok(file_size)
+}
+
+/// Compare a stored object with a local file, byte by byte. Returns its ETag
+/// when they are equal.
+async fn same_content(
+    client: &aws_sdk_s3::Client,
+    object: &S3ObjectRef,
+    local: &std::path::Path,
+    cancel: &AtomicBool,
+) -> io::Result<Option<String>> {
+    let failed = |_| io::Error::other("S3 GetObject failed while checking an earlier upload");
+    let response = client
+        .get_object()
+        .bucket(&object.bucket)
+        .key(&object.key)
+        .send()
+        .await
+        .map_err(failed)?;
+    let etag = response.e_tag().unwrap_or_default().to_string();
+    let mut local = tokio::io::BufReader::new(tokio::fs::File::open(local).await?);
+    if response.content_length() != Some(local.get_ref().metadata().await?.len() as i64) {
+        return Ok(None);
+    }
+    let mut body = response.body;
+    let mut here = Vec::new();
+    while let Some(there) = body.next().await {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "upload cancelled before request",
+            ));
+        }
+        let there = there.map_err(|_| io::Error::other("S3 stream failed during a check"))?;
+        here.resize(there.len(), 0);
+        local.read_exact(&mut here).await?;
+        if here != there {
+            return Ok(None);
         }
     }
+    Ok(Some(etag))
+}
+
+pub(crate) fn locked(log: &Mutex<ResumeLog>) -> MutexGuard<'_, ResumeLog> {
+    log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 // ── SinglePut ────────────────────────────────────────────────────────────────
@@ -280,7 +370,7 @@ async fn single_put(
     destination: S3ObjectRef,
     file_size: u64,
     on_progress: &mut impl FnMut(TypedTransferProgress),
-) -> io::Result<UploadOutcome> {
+) -> io::Result<String> {
     let body = ByteStream::from_path(local_source).await.map_err(|e| {
         io::Error::other(format!("S3 upload failed to open local source stream: {e}"))
     })?;
@@ -298,14 +388,14 @@ async fn single_put(
             verify_uploaded_object(
                 provider,
                 &destination,
-                ObjectIntegrity::new(file_size, put_etag),
+                ObjectIntegrity::new(file_size, put_etag.clone()),
             )
             .await?;
             on_progress(TypedTransferProgress::Items {
                 completed: 1,
                 total: Some(1),
             });
-            Ok(file_size)
+            Ok(put_etag.unwrap_or_default())
         }
         Err(_) => Err(io::Error::other("S3 PutObject upload failed")),
     }
@@ -322,55 +412,178 @@ async fn single_put(
 async fn multipart_upload(
     local_source: &std::path::Path,
     destination: S3ObjectRef,
-    file_size: u64,
     plan: s3_multipart::MultipartPlan,
+    source_stamp: Stamp,
+    log: Option<&Mutex<ResumeLog>>,
     client: &aws_sdk_s3::Client,
     cancel: Arc<AtomicBool>,
     provider: &S3Provider,
     on_progress: &mut impl FnMut(TypedTransferProgress),
-) -> io::Result<UploadOutcome> {
+) -> io::Result<String> {
     let parts = s3_multipart::multipart_parts(&plan);
+    let part_count = plan.part_count as usize;
 
-    // A. CreateMultipartUpload. No abort needed on failure — no upload_id yet.
-    let upload_id = create_multipart_upload(client, &destination).await?;
+    // A. Go on with the logged upload, or create one. No abort is needed when
+    //    creation fails: there is no upload id yet.
+    let logged = log.and_then(|log| locked(log).multipart.get(&destination.key).cloned());
+    let mut resumed = None;
+    if let Some((upload_id, stamp)) = logged {
+        let mut op = MultipartOperation::new(destination.clone(), upload_id, plan);
+        if stamp != source_stamp {
+            // The file changed: its old parts are useless.
+            let _ = attempt_abort(client, &op).await;
+        } else if load_parts(client, &mut op, &parts).await? {
+            resumed = Some(op);
+        }
+    }
+    let mut op = match resumed {
+        Some(op) => op,
+        None => {
+            let upload_id = create_multipart_upload(client, &destination).await?;
+            let op = MultipartOperation::new(destination.clone(), upload_id, plan);
+            if let Some(log) = log {
+                locked(log).multipart(&destination.key, &op.upload_id, source_stamp)?;
+            }
+            op
+        }
+    };
 
-    let mut op = MultipartOperation::new(destination.clone(), upload_id, plan);
-    let part_count = op.plan.part_count as usize;
-
-    // Initial progress: 0 parts done.
     on_progress(TypedTransferProgress::Items {
-        completed: 0,
+        completed: op.completed_parts.len() as u64,
         total: Some(part_count as u64),
     });
 
     // B. Sequential UploadPart loop (NO concurrency). Each part streams from a
     //    bounded file offset — no full-part allocation. A cancellation check
-    //    sits at the TOP of every iteration; an in-flight part is let to settle.
+    //    sits before every attempt; an in-flight part is let to settle.
     for part_spec in parts.iter() {
-        if cancel.load(Ordering::Relaxed) {
-            let outcome = attempt_abort(client, &op).await;
-            return Err(io::Error::other(abort_or_recovery(outcome)));
+        if op
+            .completed_parts
+            .iter()
+            .any(|p| p.number == part_spec.number)
+        {
+            continue;
         }
-        match upload_one_multipart_part(client, local_source, &mut op, part_spec).await {
-            Ok(()) => {
-                let done = op.completed_parts.len();
-                if done < part_count {
-                    on_progress(TypedTransferProgress::Items {
-                        completed: done as u64,
-                        total: Some(part_count as u64),
-                    });
-                }
+        let mut attempt = 1;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let error = abort_or_recovery(attempt_abort(client, &op).await);
+                // The queue tells a cancelled job from a failed one by this kind.
+                let kind = match &error {
+                    TransferExecutionError::Io { source, .. } => source.kind(),
+                    _ => io::ErrorKind::Other,
+                };
+                return Err(io::Error::new(kind, error));
             }
-            Err(_) => {
-                // Part failed: stop scheduling further parts, attempt abort.
-                let outcome = attempt_abort(client, &op).await;
-                return Err(io::Error::other(abort_or_recovery(outcome)));
+            let Err(error) =
+                upload_one_multipart_part(client, local_source, &mut op, part_spec).await
+            else {
+                break;
+            };
+            attempt += 1;
+            if let Some(delay) = retry_backoff(attempt, MAX_PART_ATTEMPTS) {
+                tokio::time::sleep(delay).await;
+                continue;
             }
+            if log.is_some() {
+                return Err(io::Error::other(TransferExecutionError::Io {
+                    source: io::Error::other(format!(
+                        "{error}; {} of {part_count} parts are stored, {CONTINUE_HINT}",
+                        op.completed_parts.len()
+                    )),
+                    disposition: RetryDisposition::NeverRetry,
+                }));
+            }
+            let _ = attempt_abort(client, &op).await;
+            return Err(error);
+        }
+        let done = op.completed_parts.len();
+        if done < part_count {
+            on_progress(TypedTransferProgress::Items {
+                completed: done as u64,
+                total: Some(part_count as u64),
+            });
         }
     }
 
+    // Parts of two versions of the file must never become one object.
+    if stamp(&tokio::fs::metadata(local_source).await?) != source_stamp {
+        let _ = attempt_abort(client, &op).await;
+        return Err(io::Error::other(TransferExecutionError::Io {
+            source: io::Error::other("the local file changed during the upload"),
+            disposition: RetryDisposition::NeverRetry,
+        }));
+    }
+
     // C. All parts succeeded — CompleteMultipartUpload (ONE send, NO retry).
-    complete_multipart_upload(client, &op, file_size, part_count, provider, on_progress).await
+    complete_multipart_upload(client, &op, provider, on_progress).await
+}
+
+/// Take over the parts the server already has. `false`: it no longer knows
+/// this upload.
+async fn load_parts(
+    client: &aws_sdk_s3::Client,
+    op: &mut MultipartOperation,
+    planned: &[s3_multipart::MultipartPart],
+) -> io::Result<bool> {
+    let mut marker = None;
+    loop {
+        let page = client
+            .list_parts()
+            .bucket(&op.destination.bucket)
+            .key(&op.destination.key)
+            .upload_id(&op.upload_id)
+            .set_part_number_marker(marker)
+            .send()
+            .await;
+        let page = match page.map_err(|error| error.into_service_error()) {
+            Ok(page) => page,
+            Err(error) if error.code() == Some("NoSuchUpload") => return Ok(false),
+            Err(_) => return Err(io::Error::other("S3 ListParts failed")),
+        };
+        for part in page.parts() {
+            let (Some(number), Some(size), Some(etag)) =
+                (part.part_number(), part.size(), part.e_tag())
+            else {
+                continue;
+            };
+            if planned
+                .iter()
+                .any(|p| p.number == number && p.len as i64 == size)
+            {
+                op.record_part(UploadedPart {
+                    number,
+                    etag: etag.into(),
+                })?;
+            }
+        }
+        marker = page.next_part_number_marker().map(String::from);
+        if page.is_truncated() != Some(true) || marker.is_none() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Abort an unfinished upload known only from the log.
+pub(crate) async fn abort_logged(
+    provider: &S3Provider,
+    object: &S3ObjectRef,
+    upload_id: &str,
+) -> io::Result<()> {
+    let client = provider.client().await?;
+    let result = client
+        .abort_multipart_upload()
+        .bucket(&object.bucket)
+        .key(&object.key)
+        .upload_id(upload_id)
+        .send()
+        .await;
+    match result.map_err(|error| error.into_service_error()) {
+        Err(error) if error.code() != Some("NoSuchUpload") => {
+            Err(io::Error::other("S3 AbortMultipartUpload failed"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Create the multipart upload and return the upload id. ONE send, NO retry.
@@ -457,11 +670,9 @@ async fn upload_one_multipart_part(
 async fn complete_multipart_upload(
     client: &aws_sdk_s3::Client,
     op: &MultipartOperation,
-    file_size: u64,
-    part_count: usize,
     provider: &S3Provider,
     on_progress: &mut impl FnMut(TypedTransferProgress),
-) -> io::Result<UploadOutcome> {
+) -> io::Result<String> {
     let ordered = op.ordered_parts();
     let mut completed_multipart = aws_sdk_s3::types::CompletedMultipartUpload::builder();
     for p in &ordered {
@@ -487,14 +698,14 @@ async fn complete_multipart_upload(
             verify_uploaded_object(
                 provider,
                 &op.destination,
-                ObjectIntegrity::new(file_size, complete_etag),
+                ObjectIntegrity::new(op.plan.object_size, complete_etag.clone()),
             )
             .await?;
             on_progress(TypedTransferProgress::Items {
-                completed: part_count as u64,
-                total: Some(part_count as u64),
+                completed: op.plan.part_count.into(),
+                total: Some(op.plan.part_count.into()),
             });
-            Ok(file_size)
+            Ok(complete_etag.unwrap_or_default())
         }
         Err(_) => {
             // Complete failure: DO NOT claim Completed. Attempt best-effort
