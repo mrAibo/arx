@@ -2,26 +2,13 @@
 
 GitHub state is authoritative over this document. Re-fetch current `main`, issues, PRs, tags, workflow state, and releases before acting on any recorded SHA or backlog item.
 
-## CURRENT — v0.26.0 published
+## CURRENT — v0.27.0 published
 
-**Current public release:** `v0.26.0`  
-**Immutable v0.26.0 tag target:** `ebc47d10c7d3a44d2abd80776c69d13d148a72d8`  
-**Previous immutable release:** `v0.25.1` → `a0cb5452f307ef5d05d4c6b7701d95047c663a6f`  
+**Current public release:** `v0.27.0`  
+**Immutable v0.27.0 tag target:** `759966d1699a7b004fd006fb7644b7da7299433f`  
+**Previous immutable release:** `v0.26.0` → `ebc47d10c7d3a44d2abd80776c69d13d148a72d8`  
 **Platform:** Linux only; published target Linux x86_64  
 **MSRV:** Rust 1.88
-
-v0.26.0 is a reliability release over v0.25.1. It keeps the Linux x86_64 target, Rust 1.88 MSRV, and existing provider/runtime authorities:
-
-- file operations act in the right directory and never replace a file silently;
-- SSH hosts from `hosts.toml` and `~/.ssh/config` in one list, with ssh's own errors;
-- rsync progress and failure causes, and a question before quitting with running jobs;
-- S3 upload of selected files into the open folder; unknown config keys are reported;
-- full-screen shell instead of the embedded terminal; `arx --restore`;
-- navigation keys, patterns, and background Git status, disk usage and checksums.
-
-Release workflow `51350416568` validated and published the tar.gz, DEB, RPM, and `SHA256SUMS` from one ELF.
-
-## NEXT — v0.27.0 release candidate
 
 v0.27.0 extends S3 and SSH over v0.26.0. It keeps the Linux x86_64 target, Rust 1.88 MSRV, and existing provider/runtime authorities:
 
@@ -30,7 +17,7 @@ v0.27.0 extends S3 and SSH over v0.26.0. It keeps the Linux x86_64 target, Rust 
 - trash view with restore, and text search in Local files;
 - SSH password login through OpenSSH; progress inside one large Local copy.
 
-Publication is not claimed until the immutable tag and GitHub Release are verified.
+Release workflow `51585982014` validated and published the tar.gz, DEB, RPM, and `SHA256SUMS` from one ELF.
 
 ## CURRENT PRODUCT TRUTH
 
@@ -215,9 +202,9 @@ Native Windows support remains out of scope. Windows SSH clients may interoperat
 
 ## RELEASE HISTORY
 
-### v0.27.0 — release candidate
+### v0.27.0 — 2026-12-24
 
-See [docs/releases/v0.27.0.md](docs/releases/v0.27.0.md). Publication is not claimed until the immutable tag and GitHub Release are verified.
+See [docs/releases/v0.27.0.md](docs/releases/v0.27.0.md). Published from immutable tag `v0.27.0` on `759966d1699a7b004fd006fb7644b7da7299433f`; Release workflow `51585982014` validated and published all four assets.
 
 ### v0.26.0 — 2026-12-23
 
