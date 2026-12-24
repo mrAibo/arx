@@ -1,3 +1,4 @@
+mod content_search;
 mod desktop;
 mod diff;
 mod file_info;
@@ -12,6 +13,7 @@ mod webdav_multi_delete;
 mod workspace_scanner;
 mod workspace_sync_controller;
 
+pub use content_search::ContentSearch;
 pub use desktop::DesktopService;
 pub use diff::DiffService;
 pub use file_info::FileInfoService;

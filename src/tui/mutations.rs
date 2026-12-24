@@ -21,32 +21,6 @@ async fn check_delete_targets(
     location: &Location,
     targets: &[arx::vfs::RemoteDeleteTarget],
 ) -> Result<(), String> {
-    // S3 targets are exact keys. A folder is deleted only while it is an empty
-    // marker (one zero-byte object equal to the prefix).
-    if let Location::S3 { .. } = location {
-        for target in targets.iter().filter(|t| t.kind == EntryKind::Directory) {
-            match registry
-                .prove_empty_s3_prefix_at(location, &target.path)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(format!(
-                        "S3 prefix '{}' is not an empty marker. Recursive prefix delete is not supported. Nothing was deleted.",
-                        target.name
-                    ));
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Cannot verify S3 prefix '{}' is empty: {e}. Nothing was deleted.",
-                        target.name
-                    ));
-                }
-            }
-        }
-        return Ok(());
-    }
-
     let (provider, parent_path) = registry
         .provider_for_location(location)
         .map_err(|e| format!("Cannot access location: {e}"))?;
@@ -80,6 +54,106 @@ async fn check_delete_targets(
     Ok(())
 }
 
+/// Delete exactly the confirmed keys. Returns how many are gone.
+async fn delete_s3_plan(
+    registry: &arx::vfs::ProviderRegistry,
+    plan: &arx::vfs::RemoteDeletePlan,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: impl FnMut(usize, usize),
+) -> (usize, Result<(), String>) {
+    let shown = plan.folder_objects.as_deref().unwrap_or_default();
+    match registry
+        .list_s3_folders_at(&plan.location, &plan.targets)
+        .await
+    {
+        Ok(now) if now == shown => {}
+        Ok(_) => {
+            let error = "The folder changed after the question. Nothing was deleted.";
+            return (0, Err(error.into()));
+        }
+        Err(e) => {
+            let error = format!("Cannot list the S3 folder again: {e}. Nothing was deleted.");
+            return (0, Err(error));
+        }
+    }
+    let files = plan.targets.iter().filter(|t| t.kind == EntryKind::File);
+    let keys: Vec<String> = files
+        .map(|target| target.path.clone())
+        .chain(shown.iter().map(|object| object.key.clone()))
+        .collect();
+    let mut deleted = 0;
+    let mut refused = 0;
+    for batch in keys.chunks(arx::vfs::s3::S3Provider::DELETE_BATCH) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        match registry.delete_s3_keys_at(&plan.location, batch).await {
+            Ok(failed) => {
+                refused += failed;
+                deleted += batch.len().saturating_sub(failed);
+            }
+            Err(error) => return (deleted, Err(error.to_string())),
+        }
+        on_progress(deleted, keys.len());
+    }
+    if refused > 0 {
+        return (
+            deleted,
+            Err(format!("S3 refused to delete {refused} object(s)")),
+        );
+    }
+    (deleted, Ok(()))
+}
+
+fn spawn_s3_delete(
+    state: &mut AppState,
+    plan: arx::vfs::RemoteDeletePlan,
+    sync: &SyncUiRuntime,
+    pane_loader: &PaneLoader,
+) {
+    use arx::jobs::{JobEvent, JobKind, JobResult, Progress};
+    let job = sync.jobs.create_job(
+        "remote-delete",
+        JobKind::Delete,
+        format!("Permanent delete {} target(s)", plan.targets.len()),
+        Some(plan.location.clone()),
+        None,
+    );
+    state.message = Some(format!("Remote delete queued ({})", job.id));
+    state.clear_selection();
+    let (registry, pane, loader) = (state.registry.clone(), state.active, pane_loader.clone());
+    let (jobs, tx, id) = (sync.jobs.clone(), sync.job_events.clone(), job.id);
+    let _ = jobs.publish_event(&tx, JobEvent::Running { id: id.clone() });
+    tokio::spawn(async move {
+        let (deleted, result) = delete_s3_plan(&registry, &plan, &job.cancel, |done, total| {
+            let progress = Progress::Items { done, total }.into();
+            let id = id.clone();
+            let _ = jobs.publish_event(&tx, JobEvent::Progress { id, progress });
+        })
+        .await;
+        let _ = loader.load(pane, plan.location, PaneLoadPurpose::Refresh);
+        let summary = JobResult::generic(format!("{deleted} deleted"), deleted);
+        let event = match result {
+            Err(error) => JobEvent::Failed {
+                id,
+                error: format!("{error} ({deleted} deleted)"),
+                result: Some(summary),
+            },
+            Ok(()) if job.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                JobEvent::Cancelled {
+                    id,
+                    result: summary,
+                }
+            }
+            Ok(()) => JobEvent::Completed {
+                id,
+                result: summary,
+            },
+        };
+        let _ = jobs.publish_event(&tx, event);
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_action(
     state: &mut AppState,
@@ -90,6 +164,7 @@ pub(super) fn handle_action(
     active_listed: &[&ListedEntry],
     sync: &SyncUiRuntime,
     pane_loader: &PaneLoader,
+    effect_dispatcher: &EffectDispatcher,
 ) -> bool {
     match action {
         Action::Mkdir => {
@@ -165,6 +240,7 @@ pub(super) fn handle_action(
                 state.pending_delete = Some(arx::vfs::RemoteDeletePlan {
                     location: state.active_pane().location.clone(),
                     targets,
+                    folder_objects: Some(Vec::new()),
                     created_at: std::time::Instant::now(),
                 });
                 state.message =
@@ -179,18 +255,38 @@ pub(super) fn handle_action(
                     .selection_names(state.active, &state.active_pane().location)
                     .map(|names| names.iter().cloned().collect())
                     .unwrap_or_default();
-                match super::transfers::s3_rows(&selected, focused_listed, active_listed)
-                    .and_then(|rows| rows.into_iter().map(s3_delete_target).collect())
-                {
+                match super::transfers::s3_rows(&selected, focused_listed, active_listed).and_then(
+                    |rows| {
+                        rows.into_iter()
+                            .map(s3_delete_target)
+                            .collect::<Result<Vec<_>, _>>()
+                    },
+                ) {
                     Ok(targets) => {
+                        let location = state.active_pane().location.clone();
+                        let has_folder = targets.iter().any(|t| t.kind == EntryKind::Directory);
+                        state.message = Some(if has_folder {
+                            // Show the question now and fill in the count, so it
+                            // never pops up under the user's next key press.
+                            let id = effect_dispatcher.dispatch(
+                                EffectLane::DeletePreview,
+                                EffectScope::Location(location.clone()),
+                                Effect::ListS3DeleteTargets {
+                                    location: location.clone(),
+                                    targets: targets.clone(),
+                                },
+                            );
+                            state.register_effect(EffectLane::DeletePreview, id);
+                            "Counting the objects in the folder, Escape to cancel".into()
+                        } else {
+                            "Press Enter to confirm permanent deletion, Escape to cancel".into()
+                        });
                         state.pending_delete = Some(arx::vfs::RemoteDeletePlan {
-                            location: state.active_pane().location.clone(),
+                            location,
                             targets,
+                            folder_objects: (!has_folder).then(Vec::new),
                             created_at: std::time::Instant::now(),
                         });
-                        state.message = Some(
-                            "Press Enter to confirm permanent deletion, Escape to cancel".into(),
-                        );
                     }
                     Err(error) => state.message = Some(error),
                 }
@@ -400,9 +496,17 @@ pub(super) fn handle_action(
                 state.message = Some(format!("WebDAV recursive delete queued ({queued_id})"));
                 return true;
             }
+            if matches!(&state.pending_delete, Some(plan) if plan.folder_objects.is_none()) {
+                state.message = Some("Still counting; nothing was deleted yet".into());
+                return true;
+            }
             let Some(plan) = state.pending_delete.take() else {
                 return true;
             };
+            if plan.location.provider_id() == arx::vfs::ProviderId::S3 {
+                spawn_s3_delete(state, plan, sync, pane_loader);
+                return true;
+            }
             let registry = state.registry.clone();
             let pane = state.active;
             let loader = pane_loader.clone();
@@ -449,18 +553,11 @@ pub(super) fn handle_action(
                         break;
                     }
 
-                    let result = if let arx::vfs::Location::S3 { .. } = &location {
-                        // S3: one exact DeleteObject per frozen target key.
-                        // No prefix recursion, no bucket delete. The key is the
-                        // frozen selection path, taken verbatim.
-                        registry.delete_s3_at(&location, &target.path).await
-                    } else {
-                        match target.kind {
-                            arx::vfs::EntryKind::Directory => {
-                                registry.remove_dir_at(&location, &target.path).await
-                            }
-                            _ => registry.remove_file_at(&location, &target.path).await,
+                    let result = match target.kind {
+                        arx::vfs::EntryKind::Directory => {
+                            registry.remove_dir_at(&location, &target.path).await
                         }
+                        _ => registry.remove_file_at(&location, &target.path).await,
                     };
 
                     match result {
@@ -700,7 +797,16 @@ pub(super) fn render_confirmation(frame: &mut Frame, area: Rect, state: &AppStat
         if symlink_count > 0 {
             parts.push(format!("{symlink_count} symlink(s)"));
         }
-        if dir_count > 0 {
+        if dir_count > 0 && plan.location.provider_id() == arx::vfs::ProviderId::S3 {
+            parts.push(match &plan.folder_objects {
+                Some(objects) => format!(
+                    "{dir_count} folder(s) with everything inside: {} object(s), {}",
+                    objects.len(),
+                    super::format_size(objects.iter().map(|object| object.size).sum()),
+                ),
+                None => format!("{dir_count} folder(s), counting…"),
+            });
+        } else if dir_count > 0 {
             parts.push(format!("{dir_count} empty dir(s)"));
         }
         if parts.is_empty() {

@@ -4,9 +4,9 @@
 //! runtime with the S3 endpoint pointed at a local one-shot TCP fault proxy.
 //! The proxy forwards the FIRST GetObject verbatim to upstream but closes the
 //! ARX-facing connection early after a small body prefix, causing a REAL
-//! transport/body read failure. The SECOND GetObject is a transparent
+//! transport/body read failure. Every later GetObject is a transparent
 //! pass-through and succeeds. The production S3 download seam
-//! (body.read error -> remove_staged -> cleanup_then_safe -> SafeToRetry)
+//! (body.read error -> staged file kept -> SafeToRetry -> Range request)
 //! must drive the runtime into RetryWaiting and then a successful second
 //! attempt, all under one JobId.
 //!
@@ -28,7 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 /// One-shot fault proxy: faults the first GET to OUR key, passes the rest
-/// through untouched. Counts GETs so we can assert exactly two happened.
+/// through untouched. Counts GETs so we can assert how many happened.
 struct FaultProxy {
     get_count: AtomicUsize,
     faulted_first: AtomicUsize,
@@ -255,7 +255,7 @@ async fn p8_s3_safe_read_retry_through_runtime() {
                 arx::jobs::JobEvent::RetryWaiting { id: eid } => {
                     if eid == id {
                         saw_retry_waiting = true;
-                        // Stage artifact must be gone before retry.
+                        // The bytes so far must still be there for the retry.
                         let stage_present = std::fs::read_dir(&dest_dir)
                             .map(|mut d| {
                                 d.any(|e| {
@@ -264,7 +264,7 @@ async fn p8_s3_safe_read_retry_through_runtime() {
                                 })
                             })
                             .unwrap_or(false);
-                        *observed_stage_at_retry.lock().unwrap() = Some(!stage_present);
+                        *observed_stage_at_retry.lock().unwrap() = Some(stage_present);
                     }
                 }
                 arx::jobs::JobEvent::Completed { id: eid, .. } if eid == id => {
@@ -314,7 +314,7 @@ async fn p8_s3_safe_read_retry_through_runtime() {
     let final_bytes = std::fs::read(&final_path).expect("final file readable");
 
     println!(
-        "P8 GET_COUNT={} faulted_first={} running_events={} retry_waiting={} completed={} same_job_id={} records={} stage_clean_at_retry={:?} stage_leftover={} final_progress={:?} final_bytes={} expected={}",
+        "P8 GET_COUNT={} faulted_first={} running_events={} retry_waiting={} completed={} same_job_id={} records={} stage_kept_at_retry={:?} stage_leftover={} final_progress={:?} final_bytes={} expected={}",
         proxy.get_count.load(Ordering::SeqCst),
         proxy.faulted_first.load(Ordering::SeqCst),
         saw_running,
@@ -332,8 +332,8 @@ async fn p8_s3_safe_read_retry_through_runtime() {
     // Required facts.
     assert_eq!(
         proxy.get_count.load(Ordering::SeqCst),
-        2,
-        "exactly two GetObject"
+        3,
+        "the faulted GetObject, a fresh one for the ETag, and one for the rest"
     );
     assert_eq!(
         proxy.faulted_first.load(Ordering::SeqCst),
@@ -348,7 +348,7 @@ async fn p8_s3_safe_read_retry_through_runtime() {
     assert_eq!(
         *observed_stage_at_retry.lock().unwrap(),
         Some(true),
-        "staged .arx-part removed before retry"
+        "staged .arx-part kept for the retry"
     );
     assert!(!stage_leftover, "no staged artifact after success");
     assert_eq!(

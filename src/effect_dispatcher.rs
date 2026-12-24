@@ -27,6 +27,8 @@ pub enum EffectLane {
     Workspace,
     LeftPane,
     RightPane,
+    DeletePreview,
+    PickList,
     Infrastructure,
     Tree,
 }

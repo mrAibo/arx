@@ -25,6 +25,7 @@ impl OpenSshSftpConnection {
         super::validate_ssh_alias(alias)?;
 
         let mut child = Command::new("ssh")
+            .args(super::login::session_args(alias))
             .args([
                 "-T",
                 "-o",
@@ -106,6 +107,7 @@ impl OpenSshSftpConnection {
         let status = timeout(
             Duration::from_secs(10),
             Command::new("ssh")
+                .args(super::login::session_args(alias))
                 .args([
                     "-T",
                     "-o",
@@ -210,7 +212,7 @@ pub(crate) fn connect_failure(alias: &str, stderr: &str, fallback: &str) -> Stri
         );
     }
     if stderr.contains("Host key verification failed") {
-        return format!("unknown host key; run once in a terminal and confirm: ssh {alias}");
+        return format!("unknown host key; press Alt+L to check it and log in to {alias}");
     }
     let reason: String = stderr
         .lines()
@@ -222,7 +224,7 @@ pub(crate) fn connect_failure(alias: &str, stderr: &str, fallback: &str) -> Stri
         .filter(|c| !c.is_control())
         .collect();
     if reason.contains("Permission denied") {
-        return format!("login needs an SSH key or ssh-agent; {reason}");
+        return format!("press Alt+L to log in with a password; {reason}");
     }
     format!("SSH: {}", reason.trim_start_matches("ssh: "))
 }
@@ -283,12 +285,12 @@ mod tests {
     #[test]
     fn connect_failure_names_the_reason_and_next_step() {
         let unknown = "No ED25519 host key is known for h and you have requested strict checking.\r\nHost key verification failed.\r\n";
-        assert!(connect_failure("Prod", unknown, "x").contains("ssh Prod"));
+        assert!(connect_failure("Prod", unknown, "x").contains("log in to Prod"));
         let changed =
             "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.";
         assert!(connect_failure("Prod", changed, "x").contains("CHANGED"));
         let denied = connect_failure("p", "u@h: Permission denied (publickey).\r\n", "x");
-        assert!(denied.starts_with("login needs an SSH key"), "{denied}");
+        assert!(denied.starts_with("press Alt+L"), "{denied}");
         let dns = "ssh: Could not resolve hostname \u{1b}nope: Name or service not known\n\n";
         assert_eq!(
             connect_failure("p", dns, "x"),

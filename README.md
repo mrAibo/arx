@@ -116,12 +116,15 @@ arx
 |---|---|
 | **F3** | View — Local full preview; bounded SFTP/S3/WebDAV preview; bounded archive-member preview |
 | **F4** | Edit — Local editor; SFTP conflict-safe text edit; Archive/S3/WebDAV disabled |
-| **F5** | Copy/extract — Local↔Local, Local↔SFTP, Local↔S3 selected files and whole folders, Local↔WebDAV file/tree copy; one focused regular archive member extracts safely to Local; WebDAV↔Local supports multiple selected sibling roots; WebDAV→WebDAV supports one exact recursive collection copied to one new same-target/cross-target root |
-| **F6** | Move — Local↔Local product path; S3 disabled; WebDAV→WebDAV supports one exact collection through verified copy → revalidate → frozen-source delete, same-target or cross-target |
+| **F5** | Copy/extract — Local↔Local, Local↔SFTP, Local↔S3 selected files and whole folders, S3↔SFTP the same way through a temporary folder on this computer (needs free disk space); a Local↔S3 copy that broke off goes on where it stopped when you start the same copy again, and folders move four files at a time, Local↔WebDAV file/tree copy; one focused regular archive member extracts safely to Local; WebDAV↔Local supports multiple selected sibling roots; WebDAV→WebDAV supports one exact recursive collection copied to one new same-target/cross-target root |
+| **F6** | Move — Local↔Local; Local↔SFTP (needs rsync) and Local↔S3 copy, check, and only then delete the original; an existing destination is refused; WebDAV→WebDAV supports one exact collection through verified copy → revalidate → frozen-source delete, same-target or cross-target |
 | **F7** | Create directory — Local/SFTP, S3 prefix marker, WebDAV MKCOL |
-| **F8** | Delete — Local trash; confirmed SFTP delete; exact S3 object / proven-empty marker delete; WebDAV supports safe bounded recursive delete for one or more exact selected collection roots |
+| **F8** | Delete — Local trash; confirmed SFTP delete; S3 files and whole folders after showing the object count and size; WebDAV supports safe bounded recursive delete for one or more exact selected collection roots |
 | Shift+F6 | Rename |
 | Ctrl+U | Swap panes |
+| Alt+F | Find text in all files below the active local folder; Enter shows the file |
+| Alt+L | Log in to an SSH server that needs a password, passphrase or one-time code. `ssh` itself asks; ARX never sees or stores the secret |
+| Alt+X | Trash: list deleted local files; Enter puts one back |
 | Ctrl+X C / L / O / S | chmod / hardlink / chown / symlink |
 | Ctrl+\\ | Toggle split pane |
 

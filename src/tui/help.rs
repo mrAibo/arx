@@ -208,6 +208,18 @@ fn help_full_lines(keymap: Option<&arx::input::Keymap>) -> Vec<Line<'static>> {
         Line::from("  *              Invert selection"),
         Line::from("  +              Select by pattern (*.txt)"),
         Line::from("  /              Quick filter by name or pattern"),
+        Line::from(format!(
+            "  {}Find text in files",
+            k(ActionId::SearchContents)
+        )),
+        Line::from(format!(
+            "  {}SSH login with password",
+            k(ActionId::SshLogin)
+        )),
+        Line::from(format!(
+            "  {}Trash: put a file back",
+            k(ActionId::OpenTrash)
+        )),
         Line::from("  Ctrl+H         Toggle hidden (dot) files"),
         Line::from("  Alt+T          Toggle panel mode (Full/Brief)"),
         Line::from(""),

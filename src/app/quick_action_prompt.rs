@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub enum QuickActionPrompt {
     Touch { dir: PathBuf },
     CompressTarGz { dir: PathBuf, names: Vec<String> },
+    SearchContents { dir: PathBuf },
     Rename { dir: PathBuf, name: String },
 }
 
@@ -17,6 +18,7 @@ impl QuickActionPrompt {
         match self {
             Self::Touch { .. } => " touch: ",
             Self::CompressTarGz { .. } => " tar.gz: ",
+            Self::SearchContents { .. } => " find text: ",
             Self::Rename { .. } => " rename: ",
         }
     }

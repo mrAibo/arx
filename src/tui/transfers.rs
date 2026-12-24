@@ -136,6 +136,89 @@ fn build_archive_copy_spec(
     })
 }
 
+/// S3: one spec, and so one job, per file or folder. Empty without S3.
+fn build_s3_specs(
+    registry: &ProviderRegistry,
+    (source, destination): (&Location, &Location),
+    selected: &[String],
+    names: &[String],
+    focused_listed: Option<&ListedEntry>,
+    active_listed: &[&ListedEntry],
+) -> Result<Vec<arx::transfer::S3TransferSpec>, String> {
+    match (source, destination) {
+        (Location::S3 { .. }, Location::Local(dir)) => {
+            s3_rows(selected, focused_listed, active_listed)?
+                .into_iter()
+                .map(|row| build_s3_download_spec(row, dir))
+                .collect()
+        }
+        (Location::Local(dir), Location::S3 { .. }) => {
+            build_s3_upload_specs(registry, destination, dir, names, active_listed)
+        }
+        // The executor puts the bare name into its temporary folder.
+        (Location::S3 { .. }, Location::Sftp { .. }) => {
+            s3_rows(selected, focused_listed, active_listed)?
+                .into_iter()
+                .map(|row| build_s3_download_spec(row, "".as_ref()))
+                .collect()
+        }
+        (Location::Sftp { .. }, Location::S3 { .. }) => {
+            build_s3_upload_specs(registry, destination, "".as_ref(), names, active_listed)
+        }
+        (Location::S3 { .. }, _) | (_, Location::S3 { .. }) => {
+            Err("S3 copies to and from local folders and SSH servers only".into())
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn queue_transfers(
+    state: &mut AppState,
+    sync: &SyncUiRuntime,
+    request: arx::transfer::TransferRequest,
+    s3_specs: Vec<arx::transfer::S3TransferSpec>,
+    names: Vec<String>,
+    verb: &str,
+) {
+    let work: Vec<_> = if s3_specs.is_empty() {
+        vec![(request, names)]
+    } else {
+        s3_specs
+            .into_iter()
+            .zip(names)
+            .map(|(spec, name)| {
+                let mut request = request.clone();
+                request.s3_spec = Some(spec);
+                (request, vec![name])
+            })
+            .collect()
+    };
+    let count = work.len();
+    let mut queued = String::new();
+    for (request, names) in work {
+        let id = arx::transfer::TransferPlanner::plan(request)
+            .map_err(|e| e.to_string())
+            .and_then(|plan| {
+                sync.transfers
+                    .enqueue(plan, names)
+                    .map_err(|e| e.to_string())
+            });
+        match id {
+            Ok(id) => queued = id,
+            Err(message) => {
+                state.message = Some(message);
+                return;
+            }
+        }
+    }
+    state.jobs = sync.jobs.snapshot();
+    state.message = Some(match count {
+        1 => format!("{verb} queued ({queued})"),
+        _ => format!("{verb} queued ({count} items)"),
+    });
+    state.clear_selection();
+}
+
 pub(super) fn handle_action(
     state: &mut AppState,
     action: &Action,
@@ -199,23 +282,14 @@ pub(super) fn handle_action(
                     None
                 };
 
-            // S3: one spec, and so one job, per file or folder.
-            let s3_specs = match (&src_loc, &dst_loc) {
-                (Location::S3 { .. }, Location::Local(dir)) => {
-                    s3_rows(&selected_names, focused_listed, active_listed).and_then(|rows| {
-                        rows.into_iter()
-                            .map(|row| build_s3_download_spec(row, dir))
-                            .collect()
-                    })
-                }
-                (Location::Local(dir), Location::S3 { .. }) => {
-                    build_s3_upload_specs(&state.registry, &dst_loc, dir, &names, active_listed)
-                }
-                (Location::S3 { .. }, _) => Err("S3 download requires a Local destination".into()),
-                (_, Location::S3 { .. }) => Err("S3 upload requires a Local source".into()),
-                _ => Ok(Vec::new()),
-            };
-            let s3_specs = match s3_specs {
+            let s3_specs = match build_s3_specs(
+                &state.registry,
+                (&src_loc, &dst_loc),
+                &selected_names,
+                &names,
+                focused_listed,
+                active_listed,
+            ) {
                 Ok(specs) => specs,
                 Err(message) => {
                     state.message = Some(message);
@@ -250,8 +324,15 @@ pub(super) fn handle_action(
 
             let mut executors =
                 arx::transfer::probe::local_executors(arx::transfer::probe::detect_local_tools());
-            if !s3_specs.is_empty() {
-                executors.s3 = true;
+            executors.s3 = !s3_specs.is_empty();
+            let folder = |spec: &arx::transfer::S3TransferSpec| {
+                use arx::transfer::S3TransferSpec::{DownloadTree, UploadTree};
+                matches!(spec, UploadTree { .. } | DownloadTree { .. })
+            };
+            let over_ssh = src_provider == ProviderId::Sftp || dst_provider == ProviderId::Sftp;
+            if over_ssh && !executors.rsync && s3_specs.iter().any(folder) {
+                state.message = Some("Copying folders over SSH needs rsync".into());
+                return true;
             }
             if webdav_spec.is_some() {
                 executors.webdav = true;
@@ -270,43 +351,7 @@ pub(super) fn handle_action(
                 webdav_spec,
                 archive_spec,
             };
-            let work: Vec<_> = if s3_specs.is_empty() {
-                vec![(request, names)]
-            } else {
-                s3_specs
-                    .into_iter()
-                    .zip(names)
-                    .map(|(spec, name)| {
-                        let mut request = request.clone();
-                        request.s3_spec = Some(spec);
-                        (request, vec![name])
-                    })
-                    .collect()
-            };
-            let count = work.len();
-            let mut queued = String::new();
-            for (request, names) in work {
-                let id = arx::transfer::TransferPlanner::plan(request)
-                    .map_err(|e| e.to_string())
-                    .and_then(|plan| {
-                        sync.transfers
-                            .enqueue(plan, names)
-                            .map_err(|e| e.to_string())
-                    });
-                match id {
-                    Ok(id) => queued = id,
-                    Err(message) => {
-                        state.message = Some(message);
-                        return true;
-                    }
-                }
-            }
-            state.jobs = sync.jobs.snapshot();
-            state.message = Some(match count {
-                1 => format!("Copy queued ({queued})"),
-                _ => format!("Copy queued ({count} items)"),
-            });
-            state.clear_selection();
+            queue_transfers(state, sync, request, s3_specs, names, "Copy");
             true
         }
         Action::Move => {
@@ -331,11 +376,20 @@ pub(super) fn handle_action(
             let src_provider = src_loc.provider_id();
             let dst_provider = dst_loc.provider_id();
 
-            // S3 move remains unsupported — no destructive S3 transaction.
-            if src_provider == ProviderId::S3 || dst_provider == ProviderId::S3 {
-                state.message = Some("S3 move not supported (use copy)".into());
-                return true;
-            }
+            let s3_specs = match build_s3_specs(
+                &state.registry,
+                (&src_loc, &dst_loc),
+                &selected_names,
+                &names,
+                focused_listed,
+                active_listed,
+            ) {
+                Ok(specs) => specs,
+                Err(message) => {
+                    state.message = Some(message);
+                    return true;
+                }
+            };
 
             // F6 WebDAV Move freezes source identity ONLY from current ACTIVE
             // listed rows. The passive pane contributes Location only. Any mixed
@@ -380,6 +434,7 @@ pub(super) fn handle_action(
                 .unwrap_or_default();
             let mut executors =
                 arx::transfer::probe::local_executors(arx::transfer::probe::detect_local_tools());
+            executors.s3 = !s3_specs.is_empty();
             if webdav_spec.is_some() {
                 executors.webdav = true;
             }
@@ -397,23 +452,12 @@ pub(super) fn handle_action(
                 s3_spec: None,
                 webdav_spec,
             };
-            let plan = match arx::transfer::TransferPlanner::plan(request) {
-                Ok(p) => p,
-                Err(e) => {
-                    state.message = Some(e.to_string());
-                    return true;
-                }
-            };
-            let id = match sync.transfers.enqueue(plan, names) {
-                Ok(id) => id,
-                Err(e) => {
-                    state.message = Some(e.to_string());
-                    return true;
-                }
-            };
-            state.jobs = sync.jobs.snapshot();
-            state.message = Some(format!("Move queued ({id})"));
-            state.clear_selection();
+            let over_ssh = src_provider == ProviderId::Sftp || dst_provider == ProviderId::Sftp;
+            if over_ssh && !request.executors.rsync {
+                state.message = Some("Moving over SSH needs rsync; use copy (F5) instead".into());
+                return true;
+            }
+            queue_transfers(state, sync, request, s3_specs, names, "Move");
             true
         }
         _ => false,

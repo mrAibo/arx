@@ -1,24 +1,29 @@
 //! Whole-folder Local <-> S3 copy.
 //!
-//! Both directions refuse an existing destination and leave nothing half done:
-//! a download is staged next to its destination and renamed when complete, an
-//! upload that fails or is cancelled deletes the objects it created.
+//! Both directions refuse an existing destination. A cancelled copy leaves
+//! nothing behind. A failed one keeps what is complete, and the same copy
+//! started again goes on from there: a download is staged next to its
+//! destination and renamed when complete, an upload has a [`ResumeLog`].
 
 use crate::transfer::S3TransferSpec;
 use crate::transfer::executor::{TransferExecutionError, classify_upload_error};
+use crate::transfer::s3_resume::{self, ResumeLog, stamp};
+use crate::transfer::s3_upload::{CONTINUE_HINT, locked};
 use crate::transfer::{s3_download, s3_upload};
 use crate::transfer_queue::{
     MAX_TOTAL_TRANSFER_ATTEMPTS, PauseGate, RetryDisposition, TypedTransferProgress,
 };
 use crate::transfer_retry::retry_backoff;
 use crate::vfs::local::LocalFs;
-use crate::vfs::s3::{S3ObjectRef, S3PrefixRef, S3Provider};
+use crate::vfs::s3::{S3ObjectInfo, S3ObjectRef, S3PrefixRef, S3Provider};
 use crate::vfs::validate_child_name;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -62,20 +67,99 @@ fn in_file(relative: &str, error: TransferExecutionError) -> TransferExecutionEr
     }
 }
 
+/// Run `work` for every index, four at a time. After a failure the files that
+/// are already running still finish, so their work is not lost.
+async fn for_each_file<W: Future<Output = Result<(), TransferExecutionError>>>(
+    count: usize,
+    cancel: &AtomicBool,
+    pause: &PauseGate,
+    work: impl Fn(usize) -> W,
+) -> Result<(), TransferExecutionError> {
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let worker = async || {
+        while !failed.load(Ordering::Acquire) {
+            pause.checkpoint().await;
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            let mut result = check_cancelled(cancel);
+            if result.is_ok() {
+                // Boxed: four large futures side by side would fill the stack.
+                result = Box::pin(work(index)).await;
+            }
+            if result.is_err() {
+                failed.store(true, Ordering::Release);
+                return result;
+            }
+        }
+        Ok(())
+    };
+    let (a, b, c, d) = tokio::join!(worker(), worker(), worker(), worker());
+    a.and(b).and(c).and(d)?;
+    // Cancelled while the last files were running: still nothing is kept.
+    check_cancelled(cancel)
+}
+
+/// One byte count for files that are copied side by side.
+struct FolderProgress<'a, F> {
+    total: u64,
+    state: Mutex<(Vec<u64>, &'a mut F)>,
+}
+
+impl<'a, F: FnMut(TypedTransferProgress)> FolderProgress<'a, F> {
+    fn new(files: usize, total: u64, report: &'a mut F) -> Self {
+        Self {
+            total,
+            state: Mutex::new((vec![0; files], report)),
+        }
+    }
+
+    /// A file that starts again never moves the bar back.
+    fn set(&self, file: usize, bytes: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (files, report) = &mut *state;
+        files[file] = files[file].max(bytes);
+        report(TypedTransferProgress::Bytes {
+            completed: files.iter().sum(),
+            total: Some(self.total),
+        });
+    }
+
+    fn any(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.0.iter().any(|bytes| *bytes > 0)
+    }
+}
+
+/// The error of a copy that can go on later.
+fn unfinished(error: TransferExecutionError, done: usize, of: usize) -> TransferExecutionError {
+    let disposition = match error.retry_disposition() {
+        RetryDisposition::RecoveryRequired => RetryDisposition::RecoveryRequired,
+        _ => RetryDisposition::NeverRetry,
+    };
+    TransferExecutionError::Io {
+        source: io::Error::other(format!(
+            "{error}; {done} of {of} files are complete, {CONTINUE_HINT}"
+        )),
+        disposition,
+    }
+}
+
 /// What a listing of S3 keys becomes on disk.
 #[derive(Debug, Default, PartialEq)]
 struct DownloadTree {
     /// Relative folders, parents before children.
     folders: BTreeSet<String>,
-    /// Relative path and size; the key is the folder prefix plus the path.
-    files: Vec<(String, u64)>,
+    /// Relative path, size and ETag; the key is the folder prefix plus the path.
+    files: Vec<(String, u64, Option<String>)>,
 }
 
 /// S3 keys are free text. Anything that is not a plain relative path, or that
 /// needs one name to be both a file and a folder, fails before a byte is read.
-fn plan_download(prefix: &str, keys: &[(String, u64)]) -> io::Result<DownloadTree> {
+fn plan_download(prefix: &str, objects: &[S3ObjectInfo]) -> io::Result<DownloadTree> {
     let mut tree = DownloadTree::default();
-    for (key, size) in keys {
+    for S3ObjectInfo { key, size, etag } in objects {
         let bad = || invalid(format!("S3 object {key:?} cannot be a local file"));
         let relative = key.strip_prefix(prefix).ok_or_else(bad)?;
         // A zero-byte key ending in `/` only marks a folder.
@@ -95,23 +179,99 @@ fn plan_download(prefix: &str, keys: &[(String, u64)]) -> io::Result<DownloadTre
             Some(folder) => {
                 tree.folders.insert(folder.to_string());
             }
-            None => tree.files.push((relative.to_string(), *size)),
+            None => tree.files.push((relative.to_string(), *size, etag.clone())),
         }
     }
-    match tree.files.iter().find(|(f, _)| tree.folders.contains(f)) {
-        Some((name, _)) => Err(invalid(format!(
+    match tree.files.iter().find(|(f, ..)| tree.folders.contains(f)) {
+        Some((name, ..)) => Err(invalid(format!(
             "{name:?} is both a file and a folder in S3; a local disk cannot hold both"
         ))),
         None => Ok(tree),
     }
 }
 
+/// The hidden folder a download is collected in.
+struct Stage {
+    dir: PathBuf,
+    /// The future destination folder.
+    item: PathBuf,
+    /// Which files in `item` are complete.
+    log: Mutex<ResumeLog>,
+}
+
+impl Stage {
+    fn open(parent: &Path, source: &S3PrefixRef, name: &str) -> io::Result<Self> {
+        let id = s3_resume::fingerprint(&[&source.target, &source.bucket, &source.prefix, name]);
+        let dir = parent.join(format!(".arx-copy-{id}"));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        // The lock on the log is the one that lasts.
+        s3_resume::claim(&dir, &std::fs::File::open(&dir)?)?;
+        let item = dir.join("item");
+        std::fs::DirBuilder::new().recursive(true).create(&item)?;
+        Ok(Self {
+            log: Mutex::new(ResumeLog::open_in(&dir, "log")?),
+            dir,
+            item,
+        })
+    }
+
+    /// Bring what an earlier try left in line with today's listing. Returns
+    /// the files that are complete.
+    fn prepare(&self, source: &S3PrefixRef, tree: &DownloadTree) -> io::Result<Vec<bool>> {
+        let log = locked(&self.log);
+        let mut keep = BTreeSet::new();
+        let mut ready = Vec::new();
+        for (relative, _, etag) in &tree.files {
+            let path = self.item.join(relative);
+            let complete = log.done.get(relative).is_some_and(|(old, written)| {
+                Some(old) == etag.as_ref()
+                    && std::fs::symlink_metadata(&path).is_ok_and(|now| stamp(&now) == *written)
+            });
+            let name = relative.rsplit('/').next().unwrap_or(relative);
+            keep.insert(if complete {
+                path
+            } else {
+                let object = object_in(source, relative);
+                path.with_file_name(s3_download::staged_name(name, &object, etag.as_deref()))
+            });
+            ready.push(complete);
+        }
+        let mut pending = vec![self.item.clone()];
+        while let Some(folder) = pending.pop() {
+            for entry in std::fs::read_dir(folder)? {
+                let entry = entry?;
+                let path = entry.path();
+                let relative = path.strip_prefix(&self.item).unwrap_or(&path);
+                if !entry.file_type()?.is_dir() {
+                    if !keep.contains(&path) {
+                        std::fs::remove_file(path)?;
+                    }
+                } else if relative.to_str().is_some_and(|r| tree.folders.contains(r)) {
+                    pending.push(path);
+                } else {
+                    std::fs::remove_dir_all(path)?;
+                }
+            }
+        }
+        for folder in &tree.folders {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .create(self.item.join(folder))?;
+        }
+        Ok(ready)
+    }
+}
+
 /// Download every object below `source` into the new folder `destination`.
-/// Returns the number of files.
+/// Returns the number of files. Without `resume` a failure leaves nothing.
 pub(crate) async fn download_tree(
     provider: &S3Provider,
     source: &S3PrefixRef,
     destination: &Path,
+    resume: bool,
     cancel: Arc<AtomicBool>,
     pause: PauseGate,
     on_progress: &mut impl FnMut(TypedTransferProgress),
@@ -123,8 +283,8 @@ pub(crate) async fn download_tree(
     ) else {
         return Err(invalid("local destination has no usable name".into()).into());
     };
-    let name = [name.to_string()];
-    LocalFs::ensure_absent(parent, &name)?;
+    let names = [name.to_string()];
+    LocalFs::ensure_absent(parent, &names)?;
 
     let keys = provider
         .list_keys(source, usize::MAX, &cancel)
@@ -135,66 +295,99 @@ pub(crate) async fn download_tree(
         return Err(io::Error::new(io::ErrorKind::NotFound, "S3 folder no longer exists").into());
     }
     let tree = plan_download(&source.prefix, &keys)?;
-    let total: u64 = tree.files.iter().map(|(_, size)| size).sum();
+    let total: u64 = tree.files.iter().map(|(_, size, _)| size).sum();
 
-    // Removed on drop, so every early return below cleans up.
-    let stage = tempfile::Builder::new()
-        .prefix(".arx-copy-")
-        .tempdir_in(parent)?;
-    let root = stage.path().join("item");
-    std::fs::create_dir(&root)?;
-    for folder in &tree.folders {
-        std::fs::create_dir(root.join(folder))?;
-    }
-
-    let mut done = 0u64;
-    for (relative, _) in &tree.files {
-        let spec = S3TransferSpec::DownloadOne {
-            source: object_in(source, relative),
-            local_destination: root.join(relative),
-        };
-        let mut attempt = 1;
-        let bytes = loop {
-            pause.checkpoint().await;
-            check_cancelled(&cancel)?;
-            let result = s3_download::download_one(
-                provider,
-                &spec,
-                cancel.clone(),
-                pause.clone(),
-                &mut |event| {
-                    on_progress(TypedTransferProgress::Bytes {
-                        completed: done + event.completed(),
-                        total: Some(total),
-                    })
-                },
-            )
-            .await;
-            check_cancelled(&cancel)?;
-            match result {
-                Ok(bytes) => break bytes,
-                Err(error) => {
-                    attempt += 1;
-                    // Retry the one file here; restarting the whole folder
-                    // would download everything again.
-                    let delay = (error.retry_disposition() == RetryDisposition::SafeToRetry)
-                        .then(|| retry_backoff(attempt, MAX_TOTAL_TRANSFER_ATTEMPTS))
-                        .flatten();
-                    let Some(delay) = delay else {
-                        return Err(
-                            in_file(relative, error).with_disposition(RetryDisposition::NeverRetry)
-                        );
-                    };
-                    tokio::time::sleep(delay).await;
+    let stage = Stage::open(parent, source, name)?;
+    let progress = FolderProgress::new(tree.files.len(), total, on_progress);
+    let result = async {
+        let ready = stage.prepare(source, &tree)?;
+        for_each_file(tree.files.len(), &cancel, &pause, |index| {
+            let (relative, size, etag) = &tree.files[index];
+            let (stage, progress, cancel, pause) = (&stage, &progress, &cancel, &pause);
+            let ready = ready[index];
+            async move {
+                if !ready {
+                    let object = object_in(source, relative);
+                    let to = stage.item.join(relative);
+                    let report = |bytes| progress.set(index, bytes);
+                    download_file(provider, object, &to, cancel, pause, report)
+                        .await
+                        .map_err(|error| in_file(relative, error))?;
+                    let written = stamp(&std::fs::symlink_metadata(&to)?);
+                    let etag = etag.as_deref().unwrap_or_default();
+                    locked(&stage.log).finish(relative, etag, written)?;
                 }
+                progress.set(index, *size);
+                Ok(())
             }
-        };
-        done += bytes;
+        })
+        .await?;
+        LocalFs::ensure_absent(parent, &names)?;
+        std::fs::rename(&stage.item, destination)?;
+        Ok(tree.files.len())
     }
+    .await;
 
-    LocalFs::ensure_absent(parent, &name)?;
-    std::fs::rename(&root, destination)?;
-    Ok(tree.files.len())
+    let cancelled = check_cancelled(&cancel);
+    if cancelled.is_ok()
+        && resume
+        && progress.any()
+        && let Err(error) = result
+    {
+        let done = locked(&stage.log).done.len();
+        return Err(unfinished(error, done, tree.files.len()));
+    }
+    let removed = std::fs::remove_dir_all(&stage.dir);
+    let count = result.map_err(|error| {
+        cancelled
+            .err()
+            .unwrap_or(error)
+            .with_disposition(RetryDisposition::NeverRetry)
+    })?;
+    // The copy is complete; an empty hidden folder is no reason to fail it.
+    drop(removed);
+    Ok(count)
+}
+
+/// One file of a folder. Restarting the whole folder for a hiccup would be a
+/// waste, so the file is tried again here.
+async fn download_file(
+    provider: &S3Provider,
+    source: S3ObjectRef,
+    to: &Path,
+    cancel: &Arc<AtomicBool>,
+    pause: &PauseGate,
+    report: impl Fn(u64),
+) -> Result<(), TransferExecutionError> {
+    let spec = S3TransferSpec::DownloadOne {
+        source,
+        local_destination: to.to_path_buf(),
+    };
+    let mut attempt = 1;
+    loop {
+        pause.checkpoint().await;
+        check_cancelled(cancel)?;
+        let result = s3_download::download_one(
+            provider,
+            &spec,
+            cancel.clone(),
+            pause.clone(),
+            &mut |event| report(event.completed()),
+        )
+        .await;
+        check_cancelled(cancel)?;
+        let Err(error) = result else {
+            return Ok(());
+        };
+        attempt += 1;
+        let delay = (error.retry_disposition() == RetryDisposition::SafeToRetry)
+            .then(|| retry_backoff(attempt, MAX_TOTAL_TRANSFER_ATTEMPTS))
+            .flatten();
+        match delay {
+            Some(delay) => tokio::time::sleep(delay).await,
+            None => return Err(error),
+        }
+    }
 }
 
 /// Relative S3 path, local path and size of every file, plus empty folders.
@@ -245,11 +438,12 @@ fn plan_upload(root: &Path) -> io::Result<UploadTree> {
 }
 
 /// Upload the folder `source` as the new S3 folder `destination`.
-/// Returns the number of files.
+/// Returns the number of files. Without `resume` a failure leaves nothing.
 pub(crate) async fn upload_tree(
     provider: &S3Provider,
     source: &Path,
     destination: &S3PrefixRef,
+    resume: bool,
     cancel: Arc<AtomicBool>,
     pause: PauseGate,
     on_progress: &mut impl FnMut(TypedTransferProgress),
@@ -261,11 +455,18 @@ pub(crate) async fn upload_tree(
         .map_err(|error| TransferExecutionError::Worker(error.to_string()))??;
     pause.checkpoint().await;
     check_cancelled(&cancel)?;
-    if !provider
-        .list_keys(destination, 1, &cancel)
-        .await?
-        .is_empty()
-    {
+    let log = ResumeLog::open(
+        &destination.target,
+        &destination.bucket,
+        &destination.prefix,
+        source,
+    )?;
+    let fresh = log.started.is_empty();
+    let limit = if fresh { 1 } else { usize::MAX };
+    let existing = provider.list_keys(destination, limit, &cancel).await?;
+    check_cancelled(&cancel)?;
+    if fresh && !existing.is_empty() {
+        log.remove();
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("S3 folder {:?} already exists", destination.prefix),
@@ -273,36 +474,60 @@ pub(crate) async fn upload_tree(
         .into());
     }
 
-    let mut created = Vec::new();
+    let log = Mutex::new(log);
     let result = upload_all(
         provider,
         &tree,
         destination,
+        existing,
+        &log,
         &cancel,
         &pause,
-        &mut created,
         on_progress,
     )
     .await;
+    let log = log.into_inner().unwrap_or_else(|p| p.into_inner());
     let Err(error) = result else {
+        log.remove();
         return Ok(tree.files.len());
     };
+    let cancelled = check_cancelled(&cancel);
+    if cancelled.is_ok() && resume && !(log.done.is_empty() && log.multipart.is_empty()) {
+        let done = tree
+            .files
+            .iter()
+            .filter(|(relative, ..)| log.done.contains_key(&object_in(destination, relative).key));
+        return Err(unfinished(error, done.count(), tree.files.len()));
+    }
+    let error = match error.retry_disposition() {
+        RetryDisposition::RecoveryRequired => error,
+        _ => cancelled.err().unwrap_or(error),
+    };
 
-    // Delete only what this job created, then look at what is really left: a
+    // Delete only what this copy created, then look at what is really left: a
     // failed request may still have stored its object.
-    let count = created.len();
-    for object in &created {
-        if provider.delete_object_exact(object).await.is_err() {
+    let object = |key: &str| object_in(destination, &key[destination.prefix.len()..]);
+    for (key, (upload_id, _)) in &log.multipart {
+        if s3_upload::abort_logged(provider, &object(key), upload_id)
+            .await
+            .is_err()
+        {
             break;
         }
     }
+    for key in log.done.keys() {
+        if provider.delete_object_exact(&object(key)).await.is_err() {
+            break;
+        }
+    }
+    let count = log.started.len();
+    log.remove();
     let never = AtomicBool::new(false);
     match provider.list_keys(destination, 1, &never).await {
         Ok(left) if left.is_empty() => Err(error),
         _ => Err(TransferExecutionError::Io {
             source: io::Error::other(format!(
-                "{error}; cleanup is incomplete, up to {} object(s) may remain in S3 folder {:?}",
-                count + 1,
+                "{error}; cleanup is incomplete, up to {count} object(s) may remain in S3 folder {:?}",
                 destination.prefix
             )),
             disposition: RetryDisposition::RecoveryRequired,
@@ -310,66 +535,112 @@ pub(crate) async fn upload_tree(
     }
 }
 
+/// Keys that are in S3 already and still equal to their local file. A file
+/// that changed since an earlier try is deleted in S3, but only if the object
+/// there is the one ARX stored.
+async fn reuse_stored(
+    provider: &S3Provider,
+    tree: &UploadTree,
+    destination: &S3PrefixRef,
+    existing: Vec<S3ObjectInfo>,
+    log: &Mutex<ResumeLog>,
+) -> Result<BTreeSet<String>, TransferExecutionError> {
+    let folders = tree
+        .empty_folders
+        .iter()
+        .map(|folder| (object_in(destination, folder).key, None));
+    let files = tree
+        .files
+        .iter()
+        .map(|(relative, path, _)| (object_in(destination, relative).key, Some(path)));
+    let wanted: BTreeMap<_, _> = folders.chain(files).collect();
+    let plain = |etag: &str| etag.trim_matches('"').to_string();
+    let mut reused = BTreeSet::new();
+    for object in existing {
+        let Some((etag, written)) = locked(log).done.get(&object.key).cloned() else {
+            continue;
+        };
+        let ours = object.etag.as_deref().map(plain) == Some(plain(&etag));
+        let current = match wanted.get(&object.key) {
+            Some(Some(path)) => stamp(&std::fs::symlink_metadata(path)?) == written,
+            Some(None) => true,
+            None => false,
+        };
+        if current && (ours || etag.is_empty()) {
+            reused.insert(object.key);
+        } else if ours {
+            let relative = &object.key[destination.prefix.len()..];
+            provider
+                .delete_object_exact(&object_in(destination, relative))
+                .await?;
+        }
+    }
+    Ok(reused)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn upload_all(
     provider: &S3Provider,
     tree: &UploadTree,
     destination: &S3PrefixRef,
+    existing: Vec<S3ObjectInfo>,
+    log: &Mutex<ResumeLog>,
     cancel: &Arc<AtomicBool>,
     pause: &PauseGate,
-    created: &mut Vec<S3ObjectRef>,
     on_progress: &mut impl FnMut(TypedTransferProgress),
 ) -> Result<(), TransferExecutionError> {
+    let reused = reuse_stored(provider, tree, destination, existing, log).await?;
     for folder in &tree.empty_folders {
         pause.checkpoint().await;
         check_cancelled(cancel)?;
         let marker = object_in(destination, folder);
+        if reused.contains(&marker.key) {
+            continue;
+        }
         let path = marker.key.trim_end_matches('/');
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        locked(log).start(&marker.key)?;
         provider
             .create_prefix_marker(&marker.bucket, parent, name)
             .await?;
-        created.push(marker);
+        locked(log).finish(&marker.key, "", [0; 7])?;
     }
 
     let total: u64 = tree.files.iter().map(|(_, _, size)| size).sum();
-    let mut done = 0u64;
-    for (relative, path, size) in &tree.files {
-        pause.checkpoint().await;
-        check_cancelled(cancel)?;
+    let progress = FolderProgress::new(tree.files.len(), total, on_progress);
+    for_each_file(tree.files.len(), cancel, pause, |index| {
+        let (relative, path, size) = &tree.files[index];
         let object = object_in(destination, relative);
-        let spec = S3TransferSpec::UploadOne {
-            local_source: path.clone(),
-            destination: object.clone(),
-        };
-        let result = s3_upload::upload_one(
-            provider,
-            &spec,
-            s3_upload::S3OverwritePolicy::Forbid,
-            cancel.clone(),
-            &mut |event| {
-                // Large files report equal-sized parts, not bytes.
-                let parts = event.total().unwrap_or(1).max(1);
-                let bytes = u128::from(*size) * u128::from(event.completed()) / u128::from(parts);
-                on_progress(TypedTransferProgress::Bytes {
-                    completed: done + bytes as u64,
-                    total: Some(total),
-                });
-            },
-        )
-        .await
-        .map_err(classify_upload_error);
-        match result {
-            Ok(_) => created.push(object),
-            Err(error) => {
-                if error.retry_disposition() != RetryDisposition::RecoveryRequired {
-                    check_cancelled(cancel)?;
-                }
-                return Err(in_file(relative, error));
+        let reused = reused.contains(&object.key);
+        let progress = &progress;
+        async move {
+            if !reused {
+                let spec = S3TransferSpec::UploadOne {
+                    local_source: path.clone(),
+                    destination: object,
+                };
+                s3_upload::upload_logged(
+                    provider,
+                    &spec,
+                    s3_upload::S3OverwritePolicy::Forbid,
+                    Some(log),
+                    cancel.clone(),
+                    &mut |event| {
+                        // Large files report equal-sized parts, not bytes.
+                        let parts = event.total().unwrap_or(1).max(1);
+                        let bytes =
+                            u128::from(*size) * u128::from(event.completed()) / u128::from(parts);
+                        progress.set(index, bytes as u64);
+                    },
+                )
+                .await
+                .map_err(|error| in_file(relative, classify_upload_error(error)))?;
             }
+            progress.set(index, *size);
+            Ok(())
         }
-        done += size;
-    }
-    Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -377,7 +648,14 @@ mod tests {
     use super::*;
 
     fn plan(keys: &[(&str, u64)]) -> io::Result<DownloadTree> {
-        let keys: Vec<_> = keys.iter().map(|(k, s)| (k.to_string(), *s)).collect();
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(key, size)| S3ObjectInfo {
+                key: key.to_string(),
+                size: *size,
+                etag: None,
+            })
+            .collect();
         plan_download("p/dir/", &keys)
     }
 
@@ -390,7 +668,10 @@ mod tests {
             ("p/dir/x/y/b", 4),
         ])
         .unwrap();
-        assert_eq!(tree.files, [("a.txt".into(), 3), ("x/y/b".into(), 4)]);
+        assert_eq!(
+            tree.files,
+            [("a.txt".into(), 3, None), ("x/y/b".into(), 4, None)]
+        );
         assert_eq!(
             tree.folders.into_iter().collect::<Vec<_>>(),
             ["empty", "x", "x/y"]

@@ -8,9 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
 use crate::remote::openssh_sftp::{connect_failure, drain_stderr};
+use crate::vfs::s3::S3Provider;
 use crate::vfs::{Location, ProviderRegistry, local::LocalFs, webdav::WebDavProvider};
 
 use super::archive_extract;
+use super::move_source::{MoveSource, remove_emptied_folders};
 use super::s3_download;
 use super::s3_tree;
 use super::s3_upload;
@@ -22,6 +24,7 @@ use super::webdav_transfer::{
     upload_tree as webdav_upload_tree,
 };
 use super::{S3TransferSpec, TransferIntent, TransferMethod, TransferPlan, WebDavTransferSpec};
+use crate::transfer::s3_resume::ResumeLog;
 use crate::transfer::sftp_copy;
 use crate::transfer_queue::TypedTransferProgress;
 
@@ -400,7 +403,9 @@ pub async fn execute_transfer(
         TransferMethod::Native => {
             execute_native(plan, names, cancel, pause, &mut on_progress).await
         }
-        TransferMethod::Rsync => execute_rsync(plan, names, cancel, &mut on_progress).await,
+        TransferMethod::Rsync => {
+            execute_rsync(plan, names, registry, cancel, &mut on_progress).await
+        }
         TransferMethod::Sftp => {
             // Fail closed until the SFTP implementation exposes the actual
             // transfer/commit phase on every failure. `Copy` is not enough to
@@ -462,64 +467,39 @@ pub async fn execute_transfer(
                     method: TransferMethod::S3,
                     reason: e.to_string(),
                 })?;
-            // ponytail: spec is the sole identity authority; names unused for S3
-            let mut files = 1;
-            match spec {
-                S3TransferSpec::UploadOne { .. } => {
-                    s3_upload::upload_one(
-                        &provider,
-                        spec,
-                        s3_upload::S3OverwritePolicy::Forbid,
-                        cancel.clone(),
-                        &mut on_progress,
-                    )
-                    .await
-                    .map_err(classify_upload_error)?;
-                }
-                S3TransferSpec::DownloadOne { .. } => {
-                    // The current download core returns plain io::Error across
-                    // both staged/read phases and local commit/post-verify
-                    // phases. Until those phases are typed explicitly, a
-                    // whole-function SafeToRetry wrapper is unsafe. Default to
-                    // NeverRetry and let the provider restore SafeToRetry only
-                    // on proven pre-finalization failures.
-                    s3_download::download_one(
-                        &provider,
-                        spec,
-                        cancel.clone(),
-                        pause,
-                        &mut on_progress,
-                    )
-                    .await?;
-                }
-                S3TransferSpec::UploadTree {
-                    local_source,
-                    destination,
-                } => {
-                    files = s3_tree::upload_tree(
-                        &provider,
-                        local_source,
-                        destination,
-                        cancel,
-                        pause,
-                        &mut on_progress,
-                    )
-                    .await?;
-                }
-                S3TransferSpec::DownloadTree {
-                    source,
-                    local_destination,
-                } => {
-                    files = s3_tree::download_tree(
-                        &provider,
-                        source,
-                        local_destination,
-                        cancel,
-                        pause,
-                        &mut on_progress,
-                    )
-                    .await?;
-                }
+            if [&plan.source, &plan.destination]
+                .iter()
+                .any(|side| matches!(side, Location::Sftp { .. }))
+            {
+                return Box::pin(s3_over_ssh(
+                    &provider,
+                    plan,
+                    spec,
+                    names,
+                    registry,
+                    cancel,
+                    pause,
+                    &mut on_progress,
+                ))
+                .await;
+            }
+            let source = if plan.intent == TransferIntent::Move {
+                Some(MoveSource::record(&provider, spec, &cancel).await?)
+            } else {
+                None
+            };
+            let stop = cancel.clone();
+            let files = Box::pin(copy_s3(
+                &provider,
+                spec,
+                true,
+                cancel,
+                pause,
+                &mut on_progress,
+            ))
+            .await?;
+            if let Some(source) = source {
+                source.delete(&provider, &stop).await?;
             }
             Ok(TransferOutcome {
                 completed: files,
@@ -805,19 +785,215 @@ async fn execute_native(
     Ok(TransferOutcome { completed, total })
 }
 
+/// Local <-> S3 copy of one frozen item. Returns the number of files.
+/// `resume`: a failure keeps what is there, and the same copy continues it.
+async fn copy_s3(
+    provider: &S3Provider,
+    spec: &S3TransferSpec,
+    resume: bool,
+    cancel: Arc<AtomicBool>,
+    pause: crate::transfer_queue::PauseGate,
+    on_progress: &mut impl FnMut(TypedTransferProgress),
+) -> Result<usize, TransferExecutionError> {
+    // Boxed: these futures are large, and a worker thread has 2 MiB of stack.
+    let mut files = 1;
+    match spec {
+        S3TransferSpec::UploadOne {
+            local_source,
+            destination,
+        } => {
+            let log = resume
+                .then(|| {
+                    let object = destination;
+                    ResumeLog::open(&object.target, &object.bucket, &object.key, local_source)
+                })
+                .transpose()?
+                .map(Mutex::new);
+            let result = Box::pin(s3_upload::upload_logged(
+                provider,
+                spec,
+                s3_upload::S3OverwritePolicy::Forbid,
+                log.as_ref(),
+                cancel.clone(),
+                on_progress,
+            ))
+            .await;
+            if let Some(log) = log.and_then(|log| log.into_inner().ok())
+                && (result.is_ok() || cancel.load(Ordering::Acquire) || log.started.is_empty())
+            {
+                log.remove();
+            }
+            result.map_err(classify_upload_error)?;
+        }
+        S3TransferSpec::DownloadOne { .. } => {
+            // Only failures before the final rename are typed SafeToRetry.
+            let mut started = false;
+            let result = Box::pin(s3_download::download_one(
+                provider,
+                spec,
+                cancel,
+                pause,
+                &mut |event| {
+                    started |= event.completed() > 0;
+                    on_progress(event);
+                },
+            ))
+            .await;
+            result.map_err(|error| match error {
+                TransferExecutionError::Io {
+                    source,
+                    disposition: disposition @ crate::transfer_queue::RetryDisposition::SafeToRetry,
+                } if resume && started => TransferExecutionError::Io {
+                    source: io::Error::new(
+                        source.kind(),
+                        format!("{source}; {}", s3_upload::CONTINUE_HINT),
+                    ),
+                    disposition,
+                },
+                other => other,
+            })?;
+        }
+        S3TransferSpec::UploadTree {
+            local_source,
+            destination,
+        } => {
+            files = Box::pin(s3_tree::upload_tree(
+                provider,
+                local_source,
+                destination,
+                resume,
+                cancel,
+                pause,
+                on_progress,
+            ))
+            .await?;
+        }
+        S3TransferSpec::DownloadTree {
+            source,
+            local_destination,
+        } => {
+            files = Box::pin(s3_tree::download_tree(
+                provider,
+                source,
+                local_destination,
+                resume,
+                cancel,
+                pause,
+                on_progress,
+            ))
+            .await?;
+        }
+    }
+    Ok(files)
+}
+
+/// S3 <-> SFTP copy through a private temporary folder on this computer, which
+/// is always removed. The local side of `spec` is the bare item name.
+/// shortcut: needs local disk space for one item at a time; stream single files
+/// directly if that ever gets in the way.
+#[allow(clippy::too_many_arguments)]
+async fn s3_over_ssh(
+    provider: &S3Provider,
+    plan: &TransferPlan,
+    spec: &S3TransferSpec,
+    names: &[String],
+    registry: &ProviderRegistry,
+    cancel: Arc<AtomicBool>,
+    pause: crate::transfer_queue::PauseGate,
+    on_progress: &mut impl FnMut(TypedTransferProgress),
+) -> Result<TransferOutcome, TransferExecutionError> {
+    let cache = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&cache)?;
+    let stage = tempfile::Builder::new()
+        .prefix("arx-s3-ssh-")
+        .tempdir_in(cache)?;
+    let here = Location::Local(stage.path().to_path_buf());
+    let mut spec = spec.clone();
+    let (local, folder, upload) = match &mut spec {
+        S3TransferSpec::UploadOne { local_source, .. } => (local_source, false, true),
+        S3TransferSpec::UploadTree { local_source, .. } => (local_source, true, true),
+        S3TransferSpec::DownloadOne {
+            local_destination, ..
+        } => (local_destination, false, false),
+        S3TransferSpec::DownloadTree {
+            local_destination, ..
+        } => (local_destination, true, false),
+    };
+    *local = stage.path().join(&*local);
+
+    let mut ssh = plan.clone();
+    ssh.s3_spec = None;
+    // The SFTP executor copies single files only.
+    ssh.method = if folder {
+        TransferMethod::Rsync
+    } else {
+        TransferMethod::Sftp
+    };
+    if upload {
+        ssh.destination = here;
+    } else {
+        ssh.source = here;
+        refuse_existing(plan, names, registry).await?;
+    }
+
+    // One bar for both halves: every byte travels twice.
+    let mut size = 0;
+    let first = &mut |event: TypedTransferProgress| {
+        if let Some(total) = event.total() {
+            size = total;
+            on_progress(TypedTransferProgress::Bytes {
+                completed: event.completed(),
+                total: Some(total * 2),
+            });
+        }
+    };
+    if upload {
+        copy_over_ssh(&ssh, names, registry, cancel.clone(), pause.clone(), first).await?;
+    } else {
+        copy_s3(provider, &spec, false, cancel.clone(), pause.clone(), first).await?;
+    }
+    let second = &mut |event: TypedTransferProgress| {
+        let total = event.total().unwrap_or(1).max(1);
+        let done = u128::from(size) * u128::from(event.completed()) / u128::from(total);
+        on_progress(TypedTransferProgress::Bytes {
+            completed: size + done as u64,
+            total: Some(size * 2),
+        });
+    };
+    if upload {
+        copy_s3(provider, &spec, false, cancel, pause, second).await?;
+    } else {
+        refuse_existing(plan, names, registry).await?;
+        copy_over_ssh(&ssh, names, registry, cancel, pause, second).await?;
+    }
+    Ok(TransferOutcome {
+        completed: 1,
+        total: 1,
+    })
+}
+
+async fn copy_over_ssh(
+    plan: &TransferPlan,
+    names: &[String],
+    registry: &ProviderRegistry,
+    cancel: Arc<AtomicBool>,
+    pause: crate::transfer_queue::PauseGate,
+    on_progress: &mut impl FnMut(TypedTransferProgress),
+) -> Result<TransferOutcome, TransferExecutionError> {
+    if plan.method == TransferMethod::Rsync {
+        execute_rsync(plan, names, registry, cancel, on_progress).await
+    } else {
+        sftp_copy::execute_sftp_copy(plan, names, cancel, pause, on_progress).await
+    }
+}
+
 async fn execute_rsync(
     plan: &TransferPlan,
     names: &[String],
+    registry: &ProviderRegistry,
     cancel: Arc<AtomicBool>,
     on_progress: &mut impl FnMut(TypedTransferProgress),
 ) -> Result<TransferOutcome, TransferExecutionError> {
-    if plan.intent == TransferIntent::Move {
-        return Err(TransferExecutionError::InvalidPlan {
-            method: TransferMethod::Rsync,
-            reason: "rsync move requires a separately verified source-cleanup phase".into(),
-        });
-    }
-
     if matches!(
         (&plan.source, &plan.destination),
         (Location::Sftp { .. }, Location::Sftp { .. })
@@ -832,13 +1008,15 @@ async fn execute_rsync(
     // shortcut: names go on the command line; use --files-from if selections
     // ever outgrow the OS argument limit (rsync then fails to start).
     ensure_not_cancelled(&cancel, 0)?;
-    run_rsync(
-        &build_rsync_args(plan, names)?,
-        remote_alias(plan),
-        &cancel,
-        on_progress,
-    )
-    .await?;
+    let args = build_rsync_args(plan, names)?;
+    let moving = plan.intent == TransferIntent::Move;
+    if moving {
+        refuse_existing(plan, names, registry).await?;
+    }
+    run_rsync(&args, remote_alias(plan), &cancel, on_progress).await?;
+    if moving {
+        remove_moved(plan, names, registry, args, &cancel).await?;
+    }
 
     let total = if plan.intent == TransferIntent::Synchronize {
         1
@@ -849,6 +1027,54 @@ async fn execute_rsync(
         completed: total,
         total,
     })
+}
+
+/// A move never replaces anything, unlike a copy, which keeps a backup.
+async fn refuse_existing(
+    plan: &TransferPlan,
+    names: &[String],
+    registry: &ProviderRegistry,
+) -> Result<(), TransferExecutionError> {
+    let (provider, path) = registry.provider_for_location(&plan.destination)?;
+    let existing = provider.list_async(&path).await?;
+    match existing.iter().find(|entry| names.contains(&entry.name)) {
+        Some(entry) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists at the destination", entry.name),
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// Second rsync run: compare every file by checksum and delete the originals
+/// that match. A file that changed since the first run is copied again first.
+async fn remove_moved(
+    plan: &TransferPlan,
+    names: &[String],
+    registry: &ProviderRegistry,
+    mut args: Vec<OsString>,
+    cancel: &AtomicBool,
+) -> Result<(), TransferExecutionError> {
+    args.insert(0, "--checksum".into());
+    args.insert(0, "--remove-source-files".into());
+    match run_rsync(&args, remote_alias(plan), cancel, &mut |_| {}).await {
+        Ok(()) => {}
+        Err(TransferExecutionError::Cancelled { .. }) => {
+            return Err(io::Error::other(
+                "copied; cancelled while removing the originals, some may remain",
+            )
+            .into());
+        }
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "copied, but not every original was removed: {error}"
+            ))
+            .into());
+        }
+    }
+    let (provider, path) = registry.provider_for_location(&plan.source)?;
+    remove_emptied_folders(provider.as_ref(), &path, names).await
 }
 
 fn remote_alias(plan: &TransferPlan) -> Option<&str> {
@@ -941,7 +1167,14 @@ async fn run_rsync(
     let mut command = tokio::process::Command::new("rsync");
     if std::env::var_os("RSYNC_RSH").is_none() {
         // ssh must report a missing key instead of prompting behind the TUI.
-        command.env("RSYNC_RSH", "ssh -oBatchMode=yes");
+        let mut ssh = "ssh -oBatchMode=yes".to_string();
+        for arg in alias
+            .map(crate::remote::login::session_args)
+            .unwrap_or_default()
+        {
+            ssh = format!("{ssh} {arg}");
+        }
+        command.env("RSYNC_RSH", ssh);
     }
     let mut child = command
         .args(args)
@@ -1356,7 +1589,7 @@ mod tests {
             rsync_failure(Some("Prod"), missing, Some(127)).contains("rsync: command not found")
         );
         let key = "Host key verification failed.\r\nrsync: connection unexpectedly closed (0 bytes received so far) [sender]\nrsync error: unexplained error (code 255) at io.c(232)\n";
-        assert!(rsync_failure(Some("Prod"), key, Some(12)).contains("ssh Prod"));
+        assert!(rsync_failure(Some("Prod"), key, Some(12)).contains("log in to Prod"));
         assert_eq!(rsync_failure(None, "", Some(12)), "exit code 12");
         assert_eq!(rsync_failure(None, "", None), "rsync was killed");
     }
@@ -1425,33 +1658,6 @@ mod tests {
             source: sftp("a", "/src"),
             destination: sftp("b", "/dst"),
             intent: TransferIntent::Copy,
-            method: TransferMethod::Rsync,
-            archive_spec: None,
-            s3_spec: None,
-            webdav_spec: None,
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        assert!(matches!(
-            execute_transfer(
-                &plan,
-                &["x".into()],
-                &ProviderRegistry::new(),
-                cancel,
-                crate::transfer_queue::PauseGate::disabled(),
-                |_| {}
-            )
-            .await,
-            Err(TransferExecutionError::InvalidPlan { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn rsync_move_requires_separate_cleanup_phase() {
-        let plan = TransferPlan {
-            source: local(PathBuf::from("/src")),
-            destination: sftp("prod", "/dst"),
-            intent: TransferIntent::Move,
             method: TransferMethod::Rsync,
             archive_spec: None,
             s3_spec: None,

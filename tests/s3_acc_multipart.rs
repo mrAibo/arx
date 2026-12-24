@@ -89,14 +89,15 @@ async fn run_multipart_roundtrip(reg: &ProviderRegistry, target: &str) {
         webdav_spec: None,
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    let out = execute_transfer(
+    // Boxed: inline, these futures overflow the stack of a test thread.
+    let out = Box::pin(execute_transfer(
         &plan,
         &[k_up],
         reg,
         cancel,
         arx::transfer_queue::PauseGate::disabled(),
         |_| {},
-    )
+    ))
     .await
     .expect("multipart upload");
     assert_eq!(out.completed, 1, "multipart upload completed");
@@ -119,14 +120,14 @@ async fn run_multipart_roundtrip(reg: &ProviderRegistry, target: &str) {
         webdav_spec: None,
     };
     let cancel2 = Arc::new(AtomicBool::new(false));
-    let dout = execute_transfer(
+    let dout = Box::pin(execute_transfer(
         &dplan,
         &[k_dl],
         reg,
         cancel2,
         arx::transfer_queue::PauseGate::disabled(),
         |_| {},
-    )
+    ))
     .await
     .expect("multipart download");
     assert_eq!(dout.completed, 1);
@@ -181,14 +182,14 @@ async fn run_multipart_cancel_before(reg: &ProviderRegistry, target: &str) {
     };
     // cancel already set BEFORE execute => must not create a usable object
     let cancel = Arc::new(AtomicBool::new(true));
-    let res = execute_transfer(
+    let res = Box::pin(execute_transfer(
         &plan,
         &[k_can],
         reg,
         cancel,
         arx::transfer_queue::PauseGate::disabled(),
         |_| {},
-    )
+    ))
     .await;
     let _ = std::fs::remove_file(&tmp);
     // Any error is acceptable when cancelled before start; the key point is that

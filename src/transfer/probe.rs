@@ -171,21 +171,22 @@ fn detect_remote_tools_with(
         return Err(ProbeError::SshUnavailable);
     }
 
-    let args = [
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ConnectTimeout=5",
-        alias,
-        "rsync",
-        "--version",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect::<Vec<_>>();
+    let mut args = crate::remote::login::session_args(alias);
+    args.extend(
+        [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=5",
+            alias,
+            "rsync",
+            "--version",
+        ]
+        .map(str::to_string),
+    );
 
     let outcome = runner.run("ssh", &args)?;
     if outcome.success {
